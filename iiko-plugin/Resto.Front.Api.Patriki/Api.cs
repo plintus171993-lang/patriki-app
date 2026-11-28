@@ -321,13 +321,14 @@ namespace Resto.Front.Api.Patriki
         internal static Dictionary<string, object> Rpc(string fn, Dictionary<string, object> args)
         {
             var cfg = Config.Current;
-            var req = new HttpRequestMessage(HttpMethod.Post, RestBase + "/rest/v1/rpc/" + fn)
+            var payload = Json.Serialize(args);
+            using (var res = SendWithFallback(RestBase + "/rest/v1/rpc/" + fn, u =>
             {
-                Content = new StringContent(Json.Serialize(args), Encoding.UTF8, "application/json"),
-            };
-            req.Headers.Add("apikey", cfg.AnonKey);
-            req.Headers.TryAddWithoutValidation("Authorization", "Bearer " + cfg.AnonKey);
-            using (var res = Http.SendAsync(req).GetAwaiter().GetResult())
+                var req = new HttpRequestMessage(HttpMethod.Post, u) { Content = new StringContent(payload, Encoding.UTF8, "application/json") };
+                req.Headers.Add("apikey", cfg.AnonKey);
+                req.Headers.TryAddWithoutValidation("Authorization", "Bearer " + cfg.AnonKey);
+                return req;
+            }, null))
             {
                 var text = res.Content.ReadAsStringAsync().GetAwaiter().GetResult();
                 Dictionary<string, object> d;
@@ -341,15 +342,54 @@ namespace Resto.Front.Api.Patriki
             }
         }
 
+        /* ---------- 2.3: запасной адрес сервера ----------
+           Основной адрес — российский (api.patrikipab.ru, пересылка на хостинге Reg.ru). Если до него нет
+           соединения или пересылка ответила 502 (до Supabase запрос не дошёл) — повторяем напрямую в Supabase
+           и 5 минут ходим туда сразу. Тайм-аут без ответа не повторяем: запрос мог дойти, операцию не задваиваем. */
+        internal const string FallbackBase = "https://ozbdmczmpejyctezxrdk.supabase.co";
+        private static DateTime directUntil = DateTime.MinValue;
+
+        private static string Direct(string url, string action)
+        {
+            var path = System.Text.RegularExpressions.Regex.Replace(url ?? "", @"^https?://[^/]+", "");
+            if (path == "" || path == "/")   // старая настройка «на корень»: пересылка сама выбирала функцию
+                path = (action ?? "").StartsWith("pos_") ? "/functions/v1/waiter" : "/functions/v1/iiko";
+            return FallbackBase + path;
+        }
+
+        private static HttpResponseMessage SendWithFallback(string url, Func<string, HttpRequestMessage> make, string action)
+        {
+            var isDirect = (url ?? "").StartsWith(FallbackBase, StringComparison.OrdinalIgnoreCase);
+            if (!isDirect && DateTime.Now < directUntil) return Http.SendAsync(make(Direct(url, action))).GetAwaiter().GetResult();
+            HttpResponseMessage res;
+            try { res = Http.SendAsync(make(url)).GetAwaiter().GetResult(); }
+            catch (HttpRequestException ex) when (!isDirect)
+            {
+                directUntil = DateTime.Now.AddMinutes(5);
+                PluginContext.Log.Warn($"Карта Патрики: нет связи с {url} ({ex.Message}) — 5 минут напрямую через Supabase");
+                return Http.SendAsync(make(Direct(url, action))).GetAwaiter().GetResult();
+            }
+            if (!isDirect && (int)res.StatusCode == 502)
+            {
+                res.Dispose();
+                directUntil = DateTime.Now.AddMinutes(5);
+                PluginContext.Log.Warn($"Карта Патрики: пересылка {url} ответила 502 — 5 минут напрямую через Supabase");
+                return Http.SendAsync(make(Direct(url, action))).GetAwaiter().GetResult();
+            }
+            return res;
+        }
+
         internal static Dictionary<string, object> Post(Dictionary<string, object> body, string url = null)
         {
             var cfg = Config.Current;
-            var req = new HttpRequestMessage(HttpMethod.Post, url ?? cfg.ApiUrl)
+            var payload = Json.Serialize(body);
+            var action = body.TryGetValue("action", out var a) ? Convert.ToString(a) : "";
+            using (var res = SendWithFallback(url ?? cfg.ApiUrl, u =>
             {
-                Content = new StringContent(Json.Serialize(body), Encoding.UTF8, "application/json"),
-            };
-            req.Headers.Add("x-pos-key", cfg.PosKey);
-            using (var res = Http.SendAsync(req).GetAwaiter().GetResult())
+                var req = new HttpRequestMessage(HttpMethod.Post, u) { Content = new StringContent(payload, Encoding.UTF8, "application/json") };
+                req.Headers.Add("x-pos-key", cfg.PosKey);
+                return req;
+            }, action))
             {
                 var text = res.Content.ReadAsStringAsync().GetAwaiter().GetResult();
                 Dictionary<string, object> d;
@@ -373,7 +413,7 @@ namespace Resto.Front.Api.Patriki
     /// <summary>Настройки: patriki.json в папке настроек плагинов iikoFront.</summary>
     public sealed class Config
     {
-        public string ApiUrl { get; set; } = "https://ozbdmczmpejyctezxrdk.supabase.co/functions/v1/iiko";
+        public string ApiUrl { get; set; } = "https://api.patrikipab.ru/functions/v1/iiko";
         public string PosKey { get; set; } = "";
         // 2.2: публичный ключ приложения (тот же, что в приложении гостей) — для прямых запросов к базе
         public string AnonKey { get; set; } = "sb_publishable_PhI0d9qM0Hp7KrERGKHQfg_668fWJMv";
