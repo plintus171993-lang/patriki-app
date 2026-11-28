@@ -1,7 +1,13 @@
 // «Патрики · Официант» — приём заказов в зале.
 // Заказ уходит через серверную функцию `waiter` в iiko: на кассу (стол) и сразу на кухню (сервисная печать).
 // Без связи заказ остаётся в очереди на телефоне и уходит сам, когда связь вернётся.
-const API = 'https://ozbdmczmpejyctezxrdk.supabase.co/functions/v1/waiter';
+// Сначала российский адрес (api.patrikipab.ru — пересылка на хостинге Reg.ru), при обрыве связи — прямой адрес Supabase.
+const APIS = ['https://api.patrikipab.ru/functions/v1/waiter', 'https://ozbdmczmpejyctezxrdk.supabase.co/functions/v1/waiter'];
+// Действия только на чтение — их можно безопасно повторить на запасном адресе даже после тайм-аута.
+// Отправку заказа и изменения повторяем на другом адресе, только если запрос точно не ушёл (нет соединения).
+const READ_ONLY = new Set(['bootstrap', 'history', 'occupied', 'status', 'stock', 'stock_all', 'stock_catalog', 'stock_orders',
+  'stop', 'suppliers', 'table_orders', 'staff_list', 'staff_iiko']);
+let apiPrefer = 0, apiPreferUntil = 0; // после обрыва российского адреса 5 минут сначала идём на запасной
 const APIKEY = 'sb_publishable_PhI0d9qM0Hp7KrERGKHQfg_668fWJMv';
 const APK_URL = 'https://github.com/plintus171993-lang/patriki-app/releases/download/waiter-latest/patriki-waiter.apk';
 const BUILD = 'dev'; // сборка в GitHub подставляет номер — по нему приложение понимает, что вышло обновление
@@ -44,21 +50,35 @@ function toast(msg, kind = '') {
 function vibrate(ms = 15) { try { navigator.vibrate?.(ms); } catch { /* */ } }
 
 async function api(action, body = {}, { timeout = 25000 } = {}) {
-  const ctrl = new AbortController(); const t = setTimeout(() => ctrl.abort(), timeout);
-  try {
-    const r = await fetch(API, {
-      method: 'POST', signal: ctrl.signal,
-      headers: { 'Content-Type': 'application/json', apikey: APIKEY, 'x-waiter-token': S.token || '' },
-      body: JSON.stringify({ action, ...body }),
-    });
-    const d = await r.json().catch(() => ({}));
-    if (r.status === 401 && action !== 'login') { logout(true); throw Object.assign(new Error(d.error || 'Войдите снова'), { auth: true }); }
-    if (!r.ok) throw Object.assign(new Error(d.error || 'Ошибка сервера ' + r.status), { server: true });
-    return d;
-  } catch (e) {
-    if (e.name === 'AbortError' || e instanceof TypeError) throw Object.assign(new Error('Нет связи с сервером'), { offline: true });
-    throw e;
-  } finally { clearTimeout(t); }
+  const start = Date.now() < apiPreferUntil ? apiPrefer : 0;
+  const order = [start, ...APIS.keys()].filter((v, i, a) => a.indexOf(v) === i);
+  let lastErr;
+  for (let n = 0; n < order.length; n++) {
+    const i = order[n], last = n === order.length - 1;
+    const ctrl = new AbortController();
+    // на первом адресе ждём меньше, чтобы при недоступности быстро перейти на запасной (кроме отправки заказа)
+    const t = setTimeout(() => ctrl.abort(), !last && READ_ONLY.has(action) ? Math.min(timeout, 10000) : timeout);
+    try {
+      const r = await fetch(APIS[i], {
+        method: 'POST', signal: ctrl.signal,
+        headers: { 'Content-Type': 'application/json', apikey: APIKEY, 'x-waiter-token': S.token || '' },
+        body: JSON.stringify({ action, ...body }),
+      });
+      // 502 — пересылка на хостинге не достучалась до сервера, запрос до него не дошёл
+      if (r.status === 502 && !last) { lastErr = new Error('HTTP 502'); throw Object.assign(lastErr, { retry: true }); }
+      const d = await r.json().catch(() => ({}));
+      if (i !== 0) { apiPrefer = i; apiPreferUntil = Date.now() + 5 * 60 * 1000; } else apiPreferUntil = 0;
+      if (r.status === 401 && action !== 'login') { logout(true); throw Object.assign(new Error(d.error || 'Войдите снова'), { auth: true }); }
+      if (!r.ok) throw Object.assign(new Error(d.error || 'Ошибка сервера ' + r.status), { server: true });
+      return d;
+    } catch (e) {
+      const network = e.retry || e instanceof TypeError || (e.name === 'AbortError' && READ_ONLY.has(action));
+      if (network && !last) { lastErr = e; if (i === 0) { apiPrefer = order[n + 1]; apiPreferUntil = Date.now() + 5 * 60 * 1000; } continue; }
+      if (e.name === 'AbortError' || e instanceof TypeError || e.retry) throw Object.assign(new Error('Нет связи с сервером'), { offline: true });
+      throw e;
+    } finally { clearTimeout(t); }
+  }
+  throw Object.assign(new Error('Нет связи с сервером'), { offline: true, cause: lastErr });
 }
 
 /* ---------------- данные ---------------- */
