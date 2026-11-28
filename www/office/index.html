@@ -145,14 +145,33 @@ const SB_KEY='sb_publishable_PhI0d9qM0Hp7KrERGKHQfg_668fWJMv';
 const NET_ERR='Нет связи с сервером — проверьте интернет (или выключите VPN) и нажмите ещё раз';
 const sleep=ms=>new Promise(r=>setTimeout(r,ms));
 const isNet=e=>!!e&&(e.name==='TypeError'||e.name==='AbortError'||e.name==='TimeoutError'||/failed to fetch|networkerror|load failed|network request failed/i.test(e.message||''));
+// Сначала российский адрес (пересылка на хостинге Reg.ru), при обрыве — прямой адрес Supabase.
+const RU_URL='https://api.patrikipab.ru';
+let ruOffUntil=0; // после обрыва российского адреса 5 минут идём сразу на прямой
 // tries — сколько раз пробовать при обрыве; timeout — сколько ждать одну попытку (0 — без ограничения)
 async function netFetch(url,opt={},{tries=3,timeout=60000}={}){
+  url=String(url);
+  const viaRu=url.startsWith(SB_URL)&&Date.now()>=ruOffUntil;
+  const bases=viaRu?[RU_URL+url.slice(SB_URL.length),url]:[url];
   for(let i=0;;i++){
-    const ac=new AbortController(),t=timeout?setTimeout(()=>ac.abort(),timeout):0;
-    if(opt.signal){if(opt.signal.aborted)ac.abort();else opt.signal.addEventListener('abort',()=>ac.abort(),{once:true})}
-    try{return await fetch(url,{...opt,signal:ac.signal})}
-    catch(e){if(opt.signal?.aborted||i>=tries-1||!isNet(e))throw e;await sleep(1000*2**i)}
-    finally{clearTimeout(t)}
+    for(let b=0;b<bases.length;b++){
+      const last=b===bases.length-1;
+      const ac=new AbortController(),t=timeout?setTimeout(()=>ac.abort(),!last&&tries>1?Math.min(timeout,15000):timeout):0;
+      if(opt.signal){if(opt.signal.aborted)ac.abort();else opt.signal.addEventListener('abort',()=>ac.abort(),{once:true})}
+      try{
+        const r=await fetch(bases[b],{...opt,signal:ac.signal});
+        // 502 от пересылки — до Supabase запрос не дошёл, пробуем напрямую
+        if(r.status===502&&!last){ruOffUntil=Date.now()+300000;continue}
+        return r}
+      catch(e){
+        if(opt.signal?.aborted)throw e;
+        // запрос точно не ушёл (нет соединения) — или это повторяемое чтение: пробуем запасной адрес
+        if(!last&&(e.name==='TypeError'||(tries>1&&isNet(e)))){ruOffUntil=Date.now()+300000;continue}
+        if(i>=tries-1||!isNet(e))throw e;
+        break}
+      finally{clearTimeout(t)}
+    }
+    await sleep(1000*2**i)
   }
 }
 // чтение и обновление входа повторяем сами; запись в базу — один раз, чтобы не задвоить операцию
