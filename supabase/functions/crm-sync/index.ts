@@ -2,7 +2,7 @@
 // Каждому типу оплаты iiko соответствует своя касса (crm_cashboxes.iiko_pay_type), касса создаётся сама при первой оплате.
 // В CRM НЕ попадают: тип оплаты «Рубли» и оплата баллами (баллы — не деньги, они в разделе «Система лояльности»; сумма пишется в crm_daily_revenue.loyalty).
 // Доступ: владелец (JWT из панели) или x-pos-key = app_secrets.pos_api_key, либо service-role.
-// body: { from, to, venue:'petrogradka', action:'preview'|'save'|'types'|'probe' } — по умолчанию вчера, preview.
+// body: { from, to, venue:'petrogradka', action:'preview'|'save'|'types'|'probe'|'order' } — по умолчанию вчера, preview.
 //   types — создать кассы по всем типам оплат, встречавшимся за 90 дней (без операций, остаток 0).
 // Запускается каждый час задачей pg_cron «crm-sync-hourly» (см. supabase/025-crm-money.sql). Деплой: verify_jwt = false.
 import { createClient } from 'npm:@supabase/supabase-js@2';
@@ -112,6 +112,50 @@ async function probe(day: string) {
   return out;
 }
 
+// order — состав одного заказа iiko (для журнала списаний баллов): блюда, скидки, оплаты, официант. Только чтение.
+// body: { action:'order', order:'<uuid заказа iiko>', day:'YYYY-MM-DD' (день по Москве), debug?:true }
+async function orderDetails(order: string, day: string, debug = false) {
+  if (!/^[0-9a-f-]{36}$/i.test(order)) throw new Error('неверный номер заказа');
+  const base = (await secret('iiko_server_url')).replace(/\/+$/, '');
+  const login = await secret('iiko_server_login'), pass = await secret('iiko_server_password');
+  if (!base || !login || !pass) throw new Error('нет доступа к серверу iiko');
+  const a = await fetch(`${base}/api/auth?login=${encodeURIComponent(login)}&pass=${await sha1(pass)}`);
+  const key = (await a.text()).trim();
+  if (!a.ok || key.length > 100 || key.includes('<')) throw new Error(`сервер iiko не принял логин (${a.status})`);
+  const filters = {
+    // учётный день iiko может отличаться от календарного (ночная смена) — берём запас ±1 день
+    'OpenDate.Typed': { filterType: 'DateRange', periodType: 'CUSTOM', from: addDay(day, -1), to: addDay(day, 2), includeLow: true, includeHigh: false },
+    'UniqOrderId.Id': { filterType: 'IncludeValues', values: [order] },
+  };
+  const q = async (rows: string[], agg: string[]) => {
+    const r = await fetch(`${base}/api/v2/reports/olap?key=${key}`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ reportType: 'SALES', buildSummary: false, groupByRowFields: rows, aggregateFields: agg, filters }) });
+    const t = await r.text(); if (!r.ok) throw new Error(`OLAP ${r.status}: ${t.slice(0, 200)}`);
+    return (JSON.parse(t).data || []) as any[];
+  };
+  try {
+    if (debug) {
+      const c = await fetch(`${base}/api/v2/reports/olap/columns?reportType=SALES&key=${key}`);
+      const cols = c.ok ? await c.json() : {};
+      return { columns: Object.keys(cols).filter((k) => /order|waiter|cashier|auth|user|table|num|time|discount|pay|deleted|storned|guest|card/i.test(k)) };
+    }
+    const head = await q(['OrderNum', 'TableNum', 'OpenTime', 'CloseTime', 'WaiterName', 'Cashier', 'OrderDeleted', 'Storned'], ['DishSumInt', 'DishDiscountSumInt', 'GuestNum']);
+    const items = await q(['DishName', 'DishGroup.TopParent'], ['DishAmountInt', 'DishSumInt', 'DishDiscountSumInt']);
+    const disc = await q(['OrderDiscount.Type'], ['DiscountSum']).catch(() => []);
+    const pays = await q(['PayTypes'], ['DishDiscountSumInt']).catch(() => []);
+    const h = head[0] || {};
+    return {
+      found: head.length > 0,
+      number: h.OrderNum ?? null, table: h.TableNum ?? null, open: h.OpenTime ?? null, close: h.CloseTime ?? null,
+      waiter: h.WaiterName || '', cashier: h.Cashier || '', deleted: h.OrderDeleted || '', storned: h.Storned || '',
+      guests: h.GuestNum ?? null,
+      sum: head.reduce((s, x) => s + Number(x.DishSumInt || 0), 0), paid: head.reduce((s, x) => s + Number(x.DishDiscountSumInt || 0), 0),
+      items: items.map((x) => ({ name: x.DishName || '', group: x['DishGroup.TopParent'] || '', qty: Number(x.DishAmountInt || 0), sum: Number(x.DishSumInt || 0), paid: Number(x.DishDiscountSumInt || 0) })),
+      discounts: disc.filter((x) => x['OrderDiscount.Type']).map((x) => ({ name: x['OrderDiscount.Type'], sum: Number(x.DiscountSum || 0) })),
+      pays: pays.map((x) => ({ name: x.PayTypes || '', sum: Number(x.DishDiscountSumInt || 0) })),
+    };
+  } finally { await fetch(`${base}/api/logout?key=${key}`).catch(() => {}); }
+}
+
 const kindFor = (grp: string) => grp === 'CASH' ? 'cash' : grp === 'CARD' ? 'bank' : 'other';
 
 async function cashboxFor(venue: string, name: string, grp: string, cache: Map<string, string>) {
@@ -135,6 +179,7 @@ Deno.serve(async (req) => {
     const venue = b.venue || 'petrogradka';
     const cache = new Map<string, string>();
 
+    if (b.action === 'order') return json(await orderDetails(String(b.order || ''), b.day || mskToday(), !!b.debug));
     if (b.action === 'probe') return json(await probe(b.from || addDay(mskToday(), -1)));
     if (b.action === 'types') {
       const to = mskToday(), from = addDay(to, -90);
