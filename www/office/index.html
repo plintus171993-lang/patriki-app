@@ -946,10 +946,41 @@ async function loyRedeems(){
     $('#rTbl').innerHTML=`<div class="tw" style="max-height:65vh"><table><thead><tr><th>Время</th><th>Гость</th><th>Телефон</th><th>Карта</th><th>Заведение</th><th class="n">Списано баллов</th><th class="n">Сумма чека</th><th>Где</th><th>Статус</th></tr></thead><tbody>
     ${Object.keys(days).sort().reverse().map(d=>{const a=days[d],ok=a.filter(x=>x.status!=='returned');
       return `<tr><td colspan="5" style="background:var(--bg)"><b>${new Date(d+'T12:00:00').toLocaleDateString('ru-RU',{weekday:'short',day:'numeric',month:'long'})}</b> <span class="muted">· ${ok.length} спис.</span></td><td class="n" style="background:var(--bg)"><b>${num(ok.reduce((s,x)=>s+x.points,0))}</b></td><td colspan="3" style="background:var(--bg)"></td></tr>`+
-      a.map(x=>`<tr${x.status==='returned'?' class="muted"':''}><td class="muted">${new Date(x.created_at).toLocaleTimeString('ru-RU',{hour:'2-digit',minute:'2-digit',timeZone:'Europe/Moscow'})}</td><td><b>${esc(x.name||'—')}</b>${x.kind==='import'?' <span class="pill">перенос</span>':''}</td><td>${esc(x.phone||'')}</td><td class="muted">${esc(x.card_no||'')}</td><td>${esc(x.venue_name||'')}</td><td class="n out"><b>−${num(x.points)}</b></td><td class="n">${x.amount?rub(x.amount):''}</td><td class="muted">${SRC[x.source]||esc(x.source)}</td><td>${STS[x.status]||''}</td></tr>`).join('')}).join('')}
-    </tbody></table></div>`};
+      a.map(x=>`<tr data-id="${x.id}" style="cursor:pointer"${x.status==='returned'?' class="muted"':''}><td class="muted">${new Date(x.created_at).toLocaleTimeString('ru-RU',{hour:'2-digit',minute:'2-digit',timeZone:'Europe/Moscow'})}</td><td><b>${esc(x.name||'—')}</b>${x.kind==='import'?' <span class="pill">перенос</span>':''}</td><td>${esc(x.phone||'')}</td><td class="muted">${esc(x.card_no||'')}</td><td>${esc(x.venue_name||'')}</td><td class="n out"><b>−${num(x.points)}</b></td><td class="n">${x.amount?rub(x.amount):''}</td><td class="muted">${SRC[x.source]||esc(x.source)}</td><td>${STS[x.status]||''}</td></tr>`).join('')}).join('')}
+    </tbody></table></div>`;
+    document.querySelectorAll('#rTbl tr[data-id]').forEach(r=>r.onclick=()=>redCheck(rows.find(x=>x.id==r.dataset.id),rows))};
   $('#rF').onchange=$('#rT').onchange=load;$('#rSt').onchange=draw;$('#rS').oninput=()=>{clearTimeout(S._t);S._t=setTimeout(draw,250)};
   await load();
+}
+// чек iiko по списанию баллов: что купили, чем оплатили, кто пробил
+async function redCheck(x,all){
+  const dg=v=>(v||'').replace(/\D/g,'').slice(-10);
+  const same=all.filter(o=>o.status!=='returned'&&dg(o.phone)&&dg(o.phone)===dg(x.phone));
+  const sameDay=same.filter(o=>o.day===x.day);
+  const tm=d=>d?new Date(d).toLocaleString('ru-RU',{day:'2-digit',month:'2-digit',hour:'2-digit',minute:'2-digit'}):'—';
+  const head=`<div class="muted" style="font-size:12px;margin-bottom:10px">${esc(x.name||'Гость')} · ${esc(x.phone||'')} · карта ${esc(x.card_no||'—')} · ${esc(x.venue_name||'')}<br>
+    Списано <b>${num(x.points)}</b> баллов ${new Date(x.created_at).toLocaleString('ru-RU',{timeZone:'Europe/Moscow'})} · ${({closed:'проведено',held:'заказ ещё не закрыт на кассе',returned:'возвращено гостю'})[x.status]||''}<br>
+    За выбранный период этот номер списывал ${same.length} раз на ${num(same.reduce((s,o)=>s+o.points,0))} баллов${sameDay.length>1?` · <b style="color:var(--red,#d64545)">в этот день — ${sameDay.length} раза</b>`:''}</div>`;
+  modal('Чек со списанием баллов',head+'<div id="ckBody"><div class="empty">Загружаю чек из iiko…</div></div>',[btn('Закрыть','',closeModal)],true);
+  if(!x.iiko_order){$('#ckBody').innerHTML='<div class="empty">Это списание прошло не через кассу iiko — чека нет</div>';return}
+  let d;try{d=await callFn('crm-sync',{action:'order',order:x.iiko_order,day:x.day})}catch(e){$('#ckBody').innerHTML=`<div class="err">Не удалось получить чек из iiko: ${esc(e.message)}</div>`;return}
+  if(!d.found){$('#ckBody').innerHTML='<div class="empty">Заказ в iiko не найден'+(x.status==='returned'?' — его удалили на кассе, баллы вернулись гостю':'')+'</div>';return}
+  const ptsPay=(d.pays||[]).filter(p=>/балл/i.test(p.name)).reduce((s,p)=>s+p.sum,0);
+  const warn=[];
+  if(d.deleted&&d.deleted!=='NOT_DELETED')warn.push('Заказ удалён в iiko');
+  if(d.storned&&d.storned!=='FALSE')warn.push('Чек сторнирован (возврат)');
+  if(x.status!=='returned'&&ptsPay&&Math.abs(ptsPay-x.points)>=1)warn.push(`В iiko оплачено баллами ${num(ptsPay)}, а у гостя списано ${num(x.points)}`);
+  if(x.status!=='returned'&&!ptsPay)warn.push('В чеке iiko нет оплаты баллами, хотя у гостя баллы списаны');
+  $('#ckBody').innerHTML=`${warn.map(w=>`<div class="err" style="margin-bottom:6px">⚠ ${esc(w)}</div>`).join('')}
+    <div class="row2" style="font-size:13px;margin-bottom:10px">
+      <div>Заказ <b>№${esc(d.number??'—')}</b>${d.table!=null?' · стол '+esc(d.table):''}${d.guests?' · гостей '+esc(d.guests):''}<br><span class="muted">открыт ${tm(d.open)} · закрыт ${tm(d.close)}</span></div>
+      <div>Официант: <b>${esc(d.waiter||'—')}</b><br>Кассир: <b>${esc(d.cashier||'—')}</b></div></div>
+    <div class="tw"><table><thead><tr><th>Блюдо</th><th class="n">Кол-во</th><th class="n">Сумма</th><th class="n">Со скидкой</th></tr></thead><tbody>
+      ${(d.items||[]).map(i=>`<tr><td>${esc(i.name)}<div class="muted" style="font-size:11px">${esc(i.group)}</div></td><td class="n">${num(i.qty)}</td><td class="n">${rub(i.sum)}</td><td class="n">${rub(i.paid)}</td></tr>`).join('')}
+      <tr><td><b>Итого</b></td><td></td><td class="n"><b>${rub(d.sum)}</b></td><td class="n"><b>${rub(d.paid)}</b></td></tr></tbody></table></div>
+    ${(d.discounts||[]).length?`<h3 style="margin-top:12px">Скидки</h3><div class="tw"><table><tbody>${d.discounts.map(t=>`<tr><td>${esc(t.name)}</td><td class="n">${rub(t.sum)}</td></tr>`).join('')}</tbody></table></div>`:''}
+    <h3 style="margin-top:12px">Оплата</h3><div class="tw"><table><tbody>${(d.pays||[]).map(p=>`<tr><td>${/балл/i.test(p.name)?'<b>'+esc(p.name)+'</b>':esc(p.name)}</td><td class="n ${/балл/i.test(p.name)?'out':''}">${rub(p.sum)}</td></tr>`).join('')}</tbody></table></div>
+    ${d.paid?`<div class="muted" style="font-size:12px;margin-top:8px">Баллами оплачено ${Math.round((ptsPay||x.points)/d.paid*100)}% чека</div>`:''}`;
 }
 async function loyCards(){
   const [list,st,cfg]=await Promise.all([q(sb.rpc('crm_loyalty_list')),q(sb.rpc('loyalty_stats')),q(sb.from('loyalty_settings').select('fixed_levels').limit(1))]);
