@@ -916,7 +916,42 @@ function regMatch(R,unal,fname){
 }
 
 /* ---------- Система лояльности ---------- */
+let loyTab='cards';
 async function vLoy(){
+  $('#view').innerHTML=`<div class="tabs"><a data-t="cards">Карты гостей</a><a data-t="red">Списания по дням</a></div><div id="loyBody"><div class="empty">Загрузка…</div></div>`;
+  document.querySelectorAll('.tabs a').forEach(a=>{a.classList.toggle('on',a.dataset.t===loyTab);a.onclick=()=>{loyTab=a.dataset.t;vLoy()}});
+  if(loyTab==='red')await loyRedeems();else await loyCards();
+}
+async function loyRedeems(){
+  const f=S.cache.redF||(S.cache.redF={from:S.month+'-01',to:today()<monthEnd(S.month)?today():monthEnd(S.month),s:'',st:''});
+  const body=$('#loyBody');
+  body.innerHTML=`<div class="bar"><input type="date" id="rF" value="${f.from}"> — <input type="date" id="rT" value="${f.to}">
+    <input id="rS" placeholder="Телефон или имя гостя" value="${esc(f.s)}" style="width:220px">
+    <select id="rSt"><option value="">Все списания</option><option value="closed">Только проведённые</option><option value="returned">Только возвращённые</option><option value="held">Ещё не закрыты на кассе</option></select>
+    <span class="sp"></span><span class="muted" id="rCnt"></span></div><div id="rTbl"><div class="empty">Загрузка…</div></div>`;
+  $('#rSt').value=f.st;
+  let rows=[];
+  const load=async()=>{f.from=$('#rF').value;f.to=$('#rT').value;if(!f.from||!f.to)return;
+    rows=await q(sb.rpc('crm_loyalty_redeems',{p_from:f.from,p_to:f.to}));draw()};
+  const SRC={pos:'касса iiko',app:'приложение',venue:'касса · QR',admin:'CRM',system:'система'};
+  const STS={closed:'<span class="pill g">проведено</span>',held:'<span class="pill y">не закрыт на кассе</span>',returned:'<span class="pill r">возвращено</span>'};
+  const draw=()=>{f.s=$('#rS').value.trim().toLowerCase();f.st=$('#rSt').value;
+    const dg=f.s.replace(/\D/g,'');
+    const vis=rows.filter(x=>(S.venue==='all'||!x.venue_id||x.venue_id===S.venue)&&(!f.st||x.status===f.st)&&
+      (!f.s||(x.name||'').toLowerCase().includes(f.s)||(dg.length>=3&&(x.phone||'').replace(/\D/g,'').includes(dg))));
+    const ok=vis.filter(x=>x.status!=='returned');
+    $('#rCnt').textContent=ok.length+' списаний · '+num(ok.reduce((s,x)=>s+x.points,0))+' баллов';
+    if(!vis.length){$('#rTbl').innerHTML='<div class="empty">Списаний за эти дни нет</div>';return}
+    const days={};vis.forEach(x=>(days[x.day]=days[x.day]||[]).push(x));
+    $('#rTbl').innerHTML=`<div class="tw" style="max-height:65vh"><table><thead><tr><th>Время</th><th>Гость</th><th>Телефон</th><th>Карта</th><th>Заведение</th><th class="n">Списано баллов</th><th class="n">Сумма чека</th><th>Где</th><th>Статус</th></tr></thead><tbody>
+    ${Object.keys(days).sort().reverse().map(d=>{const a=days[d],ok=a.filter(x=>x.status!=='returned');
+      return `<tr><td colspan="5" style="background:var(--bg)"><b>${new Date(d+'T12:00:00').toLocaleDateString('ru-RU',{weekday:'short',day:'numeric',month:'long'})}</b> <span class="muted">· ${ok.length} спис.</span></td><td class="n" style="background:var(--bg)"><b>${num(ok.reduce((s,x)=>s+x.points,0))}</b></td><td colspan="3" style="background:var(--bg)"></td></tr>`+
+      a.map(x=>`<tr${x.status==='returned'?' class="muted"':''}><td class="muted">${new Date(x.created_at).toLocaleTimeString('ru-RU',{hour:'2-digit',minute:'2-digit',timeZone:'Europe/Moscow'})}</td><td><b>${esc(x.name||'—')}</b>${x.kind==='import'?' <span class="pill">перенос</span>':''}</td><td>${esc(x.phone||'')}</td><td class="muted">${esc(x.card_no||'')}</td><td>${esc(x.venue_name||'')}</td><td class="n out"><b>−${num(x.points)}</b></td><td class="n">${x.amount?rub(x.amount):''}</td><td class="muted">${SRC[x.source]||esc(x.source)}</td><td>${STS[x.status]||''}</td></tr>`).join('')}).join('')}
+    </tbody></table></div>`};
+  $('#rF').onchange=$('#rT').onchange=load;$('#rSt').onchange=draw;$('#rS').oninput=()=>{clearTimeout(S._t);S._t=setTimeout(draw,250)};
+  await load();
+}
+async function loyCards(){
   const [list,st,cfg]=await Promise.all([q(sb.rpc('crm_loyalty_list')),q(sb.rpc('loyalty_stats')),q(sb.from('loyalty_settings').select('fixed_levels').limit(1))]);
   S.fixedLevels=(cfg[0]?.fixed_levels)||[];
   list.sort((a,b)=>(b.created_at||'').localeCompare(a.created_at||''));
@@ -925,7 +960,7 @@ async function vLoy(){
   const sum=a=>a.reduce((s,x)=>s+(+x.balance||0),0);
   const since=d=>appReg.filter(x=>x.created_at&&Date.now()-new Date(x.created_at)<d*864e5).length;
   const f=S.cache.loyF||(S.cache.loyF={src:'main',s:''});
-  $('#view').innerHTML=`<div class="grid k4">
+  $('#loyBody').innerHTML=`<div class="grid k4">
     ${kpi('Баланс баллов всего',num(sum(list)),'приложение '+num(sum(app))+' · перенесённые карты '+num(sum(imp)))}
     ${kpi('Зарегистрированы в приложении',appReg.length,appReg.filter(x=>x.verified).length+' с подтверждённым номером · '+(app.length-appReg.length)+' без регистрации')}
     ${kpi('Новых гостей',since(7)+' / '+since(30),'за 7 / 30 дней')}
