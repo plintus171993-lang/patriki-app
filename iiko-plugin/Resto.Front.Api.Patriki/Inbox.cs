@@ -28,15 +28,15 @@ namespace Resto.Front.Api.Patriki
     internal sealed class Inbox : IDisposable
     {
         private const string Sender = "Заявки Патрики";
-        private static readonly TimeSpan Snooze = TimeSpan.FromMinutes(3);
 
         private readonly List<IDisposable> subscriptions = new List<IDisposable>();
         private readonly object sync = new object();
         private readonly Dictionary<string, Request> pending = new Dictionary<string, Request>();   // id → заявка
         private readonly Dictionary<string, DateTime> showAfter = new Dictionary<string, DateTime>(); // «Позже»
         private readonly HashSet<string> announced = new HashSet<string>();
+        private readonly HashSet<string> overdueAnnounced = new HashSet<string>();   // 2.4: о просрочке уже сказали
         private IDisposable statusBar;
-        private int statusCount = -1;
+        private string statusText = null;
         private int busy;       // идёт опрос
         private int showing;    // открыто окно заявки
         private DateTime lastError = DateTime.MinValue;
@@ -69,7 +69,12 @@ namespace Resto.Front.Api.Patriki
                 {
                     var ids = new HashSet<string>(fresh.Select(r => r.Id));
                     foreach (var gone in pending.Keys.Where(k => !ids.Contains(k)).ToList()) { pending.Remove(gone); showAfter.Remove(gone); }
-                    foreach (var r in fresh) pending[r.Id] = r;
+                    foreach (var r in fresh)
+                    {
+                        // попытки дозвона: сервер помнит их после обновления 041, до него — только касса
+                        if (pending.TryGetValue(r.Id, out var old)) r.Attempts = Math.Max(r.Attempts, old.Attempts);
+                        pending[r.Id] = r;
+                    }
                     newcomers = fresh.Where(r => announced.Add(r.Id)).ToList();
                 }
                 UpdateStatusBar();
@@ -80,6 +85,21 @@ namespace Resto.Front.Api.Patriki
                     PluginContext.Log.Info($"Заявки Патрики: новая заявка — {r.Headline}");
                 }
                 if (newcomers.Count > 0) Beep();
+
+                // 2.4: заявка вышла за срок — громкий сигнал, уведомление, окно поднимается сразу
+                List<Request> late;
+                lock (sync)
+                {
+                    late = pending.Values.Where(r => Sla.Overdue(r) && overdueAnnounced.Add(r.Id)).ToList();
+                    foreach (var r in late) showAfter.Remove(r.Id);
+                }
+                foreach (var r in late)
+                {
+                    PluginContext.Operations.AddNotificationMessage($"⚠ ПРОСРОЧЕНО ({Sla.Wait(r)} мин): {r.Headline}", Sender, TimeSpan.FromMinutes(3));
+                    PluginContext.Log.Warn($"Заявки Патрики: просрочена — {r.Headline}, ждёт {Sla.Wait(r)} мин");
+                }
+                if (late.Count > 0) { Beep(); Beep(); }
+                UpdateStatusBar();
 
                 ShowNextDue();
             }
@@ -97,14 +117,17 @@ namespace Resto.Front.Api.Patriki
 
         private void UpdateStatusBar()
         {
-            int n;
-            lock (sync) n = pending.Count;
-            if (n == statusCount) return;
-            statusCount = n;
+            int n, late;
+            lock (sync) { n = pending.Count; late = pending.Values.Count(Sla.Overdue); }
+            var text = n == 0 ? "" : late > 0
+                ? $"⚠ Заявки: {n}, ПРОСРОЧЕНО: {late} — Доп. операции → «Заявки из приложения»"
+                : $"🔔 Заявки из приложения: {n} — Доп. операции → «Заявки из приложения»";
+            if (text == statusText) return;
+            statusText = text;
             try { statusBar?.Dispose(); } catch { /* */ }
             statusBar = null;
             if (n > 0)
-                statusBar = PluginContext.Operations.AddStatusBarInfo($"🔔 Заявки из приложения: {n} — Доп. операции → «Заявки из приложения»", false, 200);
+                statusBar = PluginContext.Operations.AddStatusBarInfo(text, false, 200);
         }
 
         private static void Beep()
@@ -137,7 +160,7 @@ namespace Resto.Front.Api.Patriki
                     {
                         return; // экран сейчас занят (оплата, печать) — покажем при следующем опросе
                     }
-                    if (!handled) lock (sync) showAfter[next.Id] = DateTime.Now + Snooze;
+                    if (!handled) Postpone(next);
                 }
             }
             catch (Exception ex)
@@ -159,9 +182,9 @@ namespace Resto.Front.Api.Patriki
                     vm.ShowOkPopup(Sender, "Новых заявок из приложения нет.");
                     return;
                 }
-                var i = vm.ShowChooserPopup("Заявки из приложения", list.Select(r => r.Headline).ToList(), -1, ButtonWidth.Wide);
+                var i = vm.ShowChooserPopup("Заявки из приложения", list.Select(r => Sla.Badge(r) + r.Headline).ToList(), -1, ButtonWidth.Wide);
                 if (i < 0 || i >= list.Count) return;
-                if (!Show(vm, list[i])) lock (sync) showAfter[list[i].Id] = DateTime.Now + Snooze;
+                if (!Show(vm, list[i])) Postpone(list[i]);
             }
             catch (Exception ex)
             {
@@ -175,7 +198,9 @@ namespace Resto.Front.Api.Patriki
         {
             try
             {
-                return r.Kind == RequestKind.Reservation ? ShowReservation(vm, r) : ShowOrder(vm, r);
+                return r.Kind == RequestKind.Reservation ? ShowReservation(vm, r)
+                     : r.Kind == RequestKind.Event ? ShowEvent(vm, r)
+                     : ShowOrder(vm, r);
             }
             catch (ApiException ex)
             {
@@ -194,20 +219,67 @@ namespace Resto.Front.Api.Patriki
 
         private void Forget(string id)
         {
-            lock (sync) { pending.Remove(id); showAfter.Remove(id); }
+            lock (sync) { pending.Remove(id); showAfter.Remove(id); overdueAnnounced.Remove(id); }
             UpdateStatusBar();
+        }
+
+        /// <summary>
+        /// «Позже»: до срока — напомнить через 3 минуты, но не позже срока; после срока — каждую минуту.
+        /// (2.3: всегда через 3 минуты.)
+        /// </summary>
+        private void Postpone(Request r)
+        {
+            var wait = Sla.NextReminder(r);
+            lock (sync) showAfter[r.Id] = DateTime.Now + wait;
+            System.Threading.Tasks.Task.Run(() => Api.InboxLog(r.KindCode, r.Id, "snooze", "", $"напомнить через {Math.Ceiling(wait.TotalMinutes)} мин"));
+        }
+
+        /// <summary>«Не дозвонился»: заявка остаётся, окно вернётся через NoAnswerMinutes. Попытка пишется в журнал.</summary>
+        private bool NoAnswer(IViewManager vm, Request r)
+        {
+            var who = StaffName(Credentials(vm));
+            r.Attempts++;
+            var mins = Math.Max(1, Config.Current.NoAnswerMinutes);
+            lock (sync)
+            {
+                showAfter[r.Id] = DateTime.Now.AddMinutes(mins);
+                overdueAnnounced.Add(r.Id);   // реакция была — повторно о просрочке не кричим
+            }
+            System.Threading.Tasks.Task.Run(() => Api.InboxLog(r.KindCode, r.Id, "no_answer", who, $"попытка {r.Attempts}"));
+            PluginContext.Operations.AddNotificationMessage($"{r.ShortName}: не дозвонились (попытка {r.Attempts}) — напомню через {mins} мин", Sender, TimeSpan.FromSeconds(15));
+            UpdateStatusBar();
+            return true;
+        }
+
+        /// <summary>Вторая кнопка окна: «Не дозвонился» или отказ. null — передумали.</summary>
+        private static int? MoreChoice(IViewManager vm, Request r, string declineText)
+        {
+            var mins = Math.Max(1, Config.Current.NoAnswerMinutes);
+            var options = new List<string> { $"📞 Не дозвонился — напомнить через {mins} мин", declineText };
+            var i = vm.ShowChooserPopup($"{r.ShortName}: что случилось?", options, -1, ButtonWidth.Wide, "Назад");
+            return i < 0 || i >= options.Count ? (int?)null : i;
+        }
+
+        private static string Intro(Request r)
+        {
+            var s = Sla.Line(r);
+            if (r.Attempts > 0) s += $"\nУже звонили, не дозвонились: {r.Attempts} раз(а).";
+            return s + "\n\n";
         }
 
         /* ================= бронь ================= */
 
         private bool ShowReservation(IViewManager vm, Request r)
         {
-            var answer = vm.ShowYesNoCancelPopup(r.Title, r.Details + "\n\nПозвоните гостю и подтвердите бронь.",
-                "✅ Подтвердить", "❌ Отклонить", "Позже");
+            var answer = vm.ShowYesNoCancelPopup(r.Title, Intro(r) + r.Details + "\n\nПозвоните гостю и подтвердите бронь.",
+                "✅ Подтвердить", "📞 Не дозвонился / ❌ Отклонить", "Позже");
             if (answer == null) return false;
 
             if (answer == false)
             {
+                var more = MoreChoice(vm, r, "❌ Отклонить бронь");
+                if (more == null) return false;
+                if (more == 0) return NoAnswer(vm, r);
                 if (!vm.ShowYesNoPopup(r.Title, $"Отклонить бронь гостя {r.Name}?\nГость увидит в приложении, что бронь отклонена.", "Отклонить", "Назад")) return false;
                 var who = StaffName(Credentials(vm));
                 Api.Decide("front-reserve", r.Id, "decline", who, null, null, null);
@@ -251,22 +323,65 @@ namespace Resto.Front.Api.Patriki
             return (string.IsNullOrWhiteSpace(section) ? "" : section + " · ") + name + (t.SeatingCapacity > 0 ? $" ({t.SeatingCapacity} мест)" : "");
         }
 
+        /* ================= 2.4: заявка на мероприятие (сайт) ================= */
+
+        private static readonly string[] EventResults =
+        {
+            "Договорились — жду предоплату / детали",
+            "Отправил меню и расчёт, жду ответ",
+            "Попросил перезвонить позже",
+            "Только консультация, без брони",
+        };
+
+        private bool ShowEvent(IViewManager vm, Request r)
+        {
+            var answer = vm.ShowYesNoCancelPopup(r.Title, Intro(r) + r.Details + "\n\nПерезвоните гостю, обсудите дату, меню и предоплату.",
+                "📞 Позвонил — взял в работу", "📞 Не дозвонился / ❌ Неактуально", "Позже");
+            if (answer == null) return false;
+
+            if (answer == false)
+            {
+                var more = MoreChoice(vm, r, "❌ Неактуально / отказ гостя");
+                if (more == null) return false;
+                if (more == 0) return NoAnswer(vm, r);
+                if (!vm.ShowYesNoPopup(r.Title, $"Закрыть заявку №{r.Number} ({r.Name}) как неактуальную?", "Закрыть", "Назад")) return false;
+                var who0 = StaffName(Credentials(vm));
+                if (!Api.InboxLog("event", r.Id, "cancel", who0, "неактуально / отказ гостя", true))
+                    throw new InvalidOperationException("сервер не принял отметку — проверьте интернет");
+                Forget(r.Id);
+                PluginContext.Operations.AddNotificationMessage($"Заявка №{r.Number} закрыта", Sender, TimeSpan.FromSeconds(10));
+                return true;
+            }
+
+            var i = vm.ShowChooserPopup($"{r.ShortName}: чем закончился звонок?", EventResults.ToList(), -1, ButtonWidth.Wide, "Назад");
+            if (i < 0 || i >= EventResults.Length) return false;
+            var who = StaffName(Credentials(vm));
+            if (!Api.InboxLog("event", r.Id, "called", who, EventResults[i], true))
+                throw new InvalidOperationException("сервер не принял отметку — проверьте интернет");
+            Forget(r.Id);
+            vm.ShowOkPopup(r.Title, $"Заявка №{r.Number} — в работе.\nИтог звонка: {EventResults[i]}\n\nДальше ведите её в админке приложения («Сайт» → заявки) — там же заметки.");
+            return true;
+        }
+
         /* ================= заказ на доставку ================= */
 
         private bool ShowOrder(IViewManager vm, Request r)
         {
             var products = ProductIndex();
             var missing = r.Lines.Where(l => !products.ContainsKey(Norm(l.Name))).Select(l => l.Name).Distinct().ToList();
-            var text = r.Details;
+            var text = Intro(r) + r.Details;
             if (missing.Count > 0)
                 text += "\n\n⚠ Нет в меню iiko (добавьте вручную): " + string.Join(", ", missing);
             text += "\n\nПозвоните гостю, подтвердите заказ и оплату.";
 
-            var answer = vm.ShowYesNoCancelPopup(r.Title, text, "✅ Принять → на кухню", "❌ Отклонить", "Позже");
+            var answer = vm.ShowYesNoCancelPopup(r.Title, text, "✅ Принять → на кухню", "📞 Не дозвонился / ❌ Отклонить", "Позже");
             if (answer == null) return false;
 
             if (answer == false)
             {
+                var more = MoreChoice(vm, r, "❌ Отклонить заказ");
+                if (more == null) return false;
+                if (more == 0) return NoAnswer(vm, r);
                 var msg = r.Online ? "Деньги гостю вернутся автоматически." : "Гость увидит в приложении, что заказ отменён.";
                 if (!vm.ShowYesNoPopup(r.Title, $"Отклонить заказ №{r.Number}?\n{msg}", "Отклонить", "Назад")) return false;
                 var who = StaffName(Credentials(vm));
@@ -418,7 +533,7 @@ namespace Resto.Front.Api.Patriki
 
     /* ================= данные заявки ================= */
 
-    internal enum RequestKind { Reservation, Order }
+    internal enum RequestKind { Reservation, Order, Event }
 
     internal sealed class OrderLine
     {
@@ -446,11 +561,26 @@ namespace Resto.Front.Api.Patriki
         public bool Online;
         public int Subtotal, DeliveryFee, Total, Points;
         public List<OrderLine> Lines = new List<OrderLine>();
+        // 2.4: сколько раз не дозвонились (сервер после обновления 041 + касса)
+        public int Attempts;
+        // 2.4: мероприятие с сайта
+        public string EventKind;      // День рождения / Корпоратив / …
+        public string EventDate;      // дд.мм.гггг или пусто
+        public string Format;
+        public string Budget;
 
-        public string Title => Kind == RequestKind.Reservation ? $"📅 Новая бронь №{Number}" : $"🛵 Новый заказ на доставку №{Number}";
+        public string KindCode => Kind == RequestKind.Reservation ? "reservation" : Kind == RequestKind.Event ? "event" : "order";
+
+        public string ShortName => Kind == RequestKind.Reservation ? $"Бронь №{Number}" : Kind == RequestKind.Event ? $"Заявка №{Number}" : $"Доставка №{Number}";
+
+        public string Title => Kind == RequestKind.Reservation ? $"📅 Новая бронь №{Number}"
+            : Kind == RequestKind.Event ? $"🎉 Заявка на мероприятие №{Number}: {EventKind}"
+            : $"🛵 Новый заказ на доставку №{Number}";
 
         public string Headline => Kind == RequestKind.Reservation
             ? $"Бронь №{Number}: {StartsAt:dd.MM HH:mm}, {Guests} чел., {Name}, {Phone}"
+            : Kind == RequestKind.Event
+            ? $"{EventKind} №{Number}: {(string.IsNullOrEmpty(EventDate) ? "дата не указана" : EventDate)}{(Guests > 0 ? $", {Guests} чел." : "")}, {Name}, {Phone}"
             : $"Доставка №{Number}: {Total} ₽, {Name}, {Phone}";
 
         public string Details
@@ -458,7 +588,19 @@ namespace Resto.Front.Api.Patriki
             get
             {
                 var sb = new StringBuilder();
-                if (Kind == RequestKind.Reservation)
+                if (Kind == RequestKind.Event)
+                {
+                    sb.AppendLine($"Что: {EventKind}");
+                    sb.AppendLine($"Дата: {(string.IsNullOrEmpty(EventDate) ? "не указана" : EventDate)}");
+                    if (Guests > 0) sb.AppendLine($"Гостей: {Guests}");
+                    if (!string.IsNullOrWhiteSpace(Format)) sb.AppendLine($"Формат: {Format}");
+                    if (!string.IsNullOrWhiteSpace(Budget)) sb.AppendLine($"Бюджет: {Budget}");
+                    sb.AppendLine($"Имя: {Name}");
+                    sb.AppendLine($"Телефон: {Phone}");
+                    if (!string.IsNullOrWhiteSpace(Comment)) sb.AppendLine($"Комментарий: {Comment}");
+                    sb.AppendLine($"Заявка пришла: {CreatedAt:dd.MM HH:mm}");
+                }
+                else if (Kind == RequestKind.Reservation)
                 {
                     sb.AppendLine($"Когда: {StartsAt:dddd, dd.MM} в {StartsAt:HH:mm}");
                     sb.AppendLine($"Гостей: {Guests}");
@@ -507,7 +649,32 @@ namespace Resto.Front.Api.Patriki
             Name = Str(d, "name"),
             Phone = Str(d, "phone"),
             Comment = Str(d, "comment"),
+            Attempts = (int)Long(d, "attempts"),
         };
+
+        /// <summary>2.4: заявка на мероприятие (event_requests) — ключ «events» в ответе pos_inbox.</summary>
+        public static Request FromEvent(Dictionary<string, object> d)
+        {
+            var date = Str(d, "event_date");
+            if (DateTime.TryParse(date, CultureInfo.InvariantCulture, DateTimeStyles.None, out var dt)) date = dt.ToString("dd.MM.yyyy");
+            var kind = Str(d, "kind_text");
+            return new Request
+            {
+                Kind = RequestKind.Event,
+                Id = Str(d, "id"),
+                Number = Long(d, "number"),
+                CreatedAt = Time(d, "created_at"),
+                Guests = (int)Long(d, "guests"),
+                Name = Str(d, "name"),
+                Phone = Str(d, "phone"),
+                Comment = Str(d, "comment"),
+                EventKind = string.IsNullOrEmpty(kind) ? "Мероприятие" : kind,
+                EventDate = date,
+                Format = Str(d, "format"),
+                Budget = Str(d, "budget"),
+                Attempts = (int)Long(d, "attempts"),
+            };
+        }
 
         public static Request FromOrder(Dictionary<string, object> d)
         {
@@ -528,6 +695,7 @@ namespace Resto.Front.Api.Patriki
                 DeliveryFee = (int)Long(d, "delivery_fee"),
                 Total = (int)Long(d, "total"),
                 Points = (int)Long(d, "points_redeemed"),
+                Attempts = (int)Long(d, "attempts"),
             };
             if (d.TryGetValue("items", out var items) && items is IEnumerable list)
                 foreach (var o in list)
@@ -546,6 +714,47 @@ namespace Resto.Front.Api.Patriki
         {
             var s = Str(d, k);
             return DateTimeOffset.TryParse(s, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out var t) ? t.LocalDateTime : DateTime.Now;
+        }
+    }
+
+    /// <summary>
+    /// 2.4: сроки реакции на заявки. Часы работы паба 12:00–02:00 (пт–сб до 04:00): заявка, пришедшая
+    /// с 02:00 до 12:00, начинает «тикать» в 12:00. Попытка «не дозвонился» считается реакцией.
+    /// </summary>
+    internal static class Sla
+    {
+        public static int Limit(Request r) => Math.Max(1, r.Kind == RequestKind.Reservation ? Config.Current.SlaReservation
+            : r.Kind == RequestKind.Event ? Config.Current.SlaEvent : Config.Current.SlaOrder);
+
+        public static DateTime Start(DateTime created) =>
+            created.Hour >= 2 && created.Hour < 12 ? created.Date.AddHours(12) : created;
+
+        /// <summary>Сколько минут заявка ждёт (с учётом ночного перерыва).</summary>
+        public static int Wait(Request r) => Math.Max(0, (int)Math.Floor((DateTime.Now - Start(r.CreatedAt)).TotalMinutes));
+
+        public static bool Overdue(Request r) => r.Attempts == 0 && DateTime.Now >= Start(r.CreatedAt) && Wait(r) >= Limit(r);
+
+        public static string Badge(Request r) => Overdue(r) ? "⚠ " : "";
+
+        public static string Line(Request r)
+        {
+            if (DateTime.Now < Start(r.CreatedAt)) return $"🌙 Пришла ночью — срок считается с 12:00 (норматив {Limit(r)} мин).";
+            var w = Wait(r);
+            var lim = Limit(r);
+            if (r.Attempts > 0) return $"⏱ Ждёт {w} мин.";
+            return w >= lim
+                ? $"⚠ ПРОСРОЧЕНО: ждёт {w} мин при нормативе {lim} мин. Об этом узнает управляющий."
+                : $"⏱ Ждёт {w} мин — осталось {lim - w} мин из {lim}.";
+        }
+
+        /// <summary>Когда напомнить после «Позже»: до срока — через 3 мин, но не позже срока; после срока — через 1 мин.</summary>
+        public static TimeSpan NextReminder(Request r)
+        {
+            if (DateTime.Now < Start(r.CreatedAt)) return Start(r.CreatedAt) - DateTime.Now + TimeSpan.FromSeconds(5);
+            if (Overdue(r)) return TimeSpan.FromMinutes(1);
+            if (r.Attempts > 0) return TimeSpan.FromMinutes(3);
+            var left = Limit(r) - Wait(r);
+            return TimeSpan.FromMinutes(Math.Max(1, Math.Min(3, left)));
         }
     }
 }

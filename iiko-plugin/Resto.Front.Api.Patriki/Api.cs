@@ -247,7 +247,45 @@ namespace Resto.Front.Api.Patriki
                 foreach (var x in r1) if (x is Dictionary<string, object> r) list.Add(Request.FromReservation(r));
             if (d.TryGetValue("orders", out var os) && os is System.Collections.IEnumerable o1)
                 foreach (var x in o1) if (x is Dictionary<string, object> o) list.Add(Request.FromOrder(o));
+            // 2.4: заявки на мероприятия с сайта (сервер отдаёт их после обновления 041; старый сервер — ключа нет)
+            if (Config.Current.InboxEvents && d.TryGetValue("events", out var es) && es is System.Collections.IEnumerable e1)
+                foreach (var x in e1) if (x is Dictionary<string, object> e) list.Add(Request.FromEvent(e));
             return list.Where(r => !string.IsNullOrEmpty(r.Id)).ToList();
+        }
+
+        /* ---------- 2.4: журнал действий по заявкам (не дозвонился, позвонил, отложил) ---------- */
+        private static DateTime logOffUntil = DateTime.MinValue;
+
+        /// <summary>
+        /// Записать действие сотрудника по заявке. kind = reservation | order | event,
+        /// action = no_answer | called | cancel | snooze. Для мероприятий «called» / «cancel» меняет статус заявки.
+        /// Ошибки не пробрасываются (кроме ApiException для мероприятий — их показывает окно):
+        /// если на сервере ещё нет обновления 041 — касса работает как в 2.3.
+        /// </summary>
+        public static bool InboxLog(string kind, string id, string action, string staff, string note, bool throwApi = false)
+        {
+            if (string.IsNullOrWhiteSpace(Config.Current.AnonKey) || DateTime.Now < logOffUntil) return false;
+            try
+            {
+                Rpc("pos_inbox_log", new Dictionary<string, object>
+                {
+                    ["p_key"] = Config.Current.PosKey, ["p_venue"] = Config.Current.Venue, ["p_kind"] = kind, ["p_id"] = id,
+                    ["p_action"] = action, ["p_staff"] = staff ?? "", ["p_note"] = note ?? "",
+                });
+                return true;
+            }
+            catch (ApiException) when (throwApi) { throw; }
+            catch (ApiException ex)
+            {
+                PluginContext.Log.Warn($"Заявки Патрики: журнал — {ex.Message}");
+                return false;
+            }
+            catch (Exception ex)
+            {
+                logOffUntil = DateTime.Now.AddMinutes(10);
+                PluginContext.Log.Warn($"Заявки Патрики: журнал заявок недоступен ({ex.Message}) — 10 минут без записи");
+                return false;
+            }
         }
 
         /// <summary>Решение официанта: action = front-reserve | front-order, decision = confirm/decline | accept/decline.</summary>
@@ -432,6 +470,13 @@ namespace Resto.Front.Api.Patriki
         public string RedeemPayment { get; set; } = "Баллы Патрики";
         // 2.0: скидка iiko «на произвольную сумму» для бесплатного ланча (ланч-карта)
         public string LunchGiftDiscount { get; set; } = "Ланч в подарок";
+
+        // 2.4: контроль заявок — сроки реакции (минуты). Отсчёт идёт с 12:00, если заявка пришла ночью (02:00–12:00).
+        public int SlaReservation { get; set; } = 5;     // бронь стола: позвонить и подтвердить
+        public int SlaOrder { get; set; } = 3;           // доставка: принять
+        public int SlaEvent { get; set; } = 15;          // заявка на банкет / корпоратив: перезвонить
+        public int NoAnswerMinutes { get; set; } = 10;   // «Не дозвонился» — когда напомнить снова
+        public bool InboxEvents { get; set; } = true;    // показывать на кассе заявки на мероприятия с сайта
 
         public bool IsReady => !string.IsNullOrWhiteSpace(PosKey) && !string.IsNullOrWhiteSpace(ApiUrl);
 
