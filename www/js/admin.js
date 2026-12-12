@@ -620,6 +620,8 @@ async function loadBookings() {
   if (A.tab === 'bookings') draw();
 }
 setInterval(() => { if (location.hash.startsWith('#/admin') && A.menu) loadBookings(); }, 30000);
+// Заказы: живое обновление (websocket) может оборваться — раз в 20 с подтягиваем список сами, новый заказ всё равно пискнет.
+setInterval(async () => { if (!location.hash.startsWith('#/admin') || !A.menu) return; const before = (A.orders || []).map((o) => o.id + o.status).join(); try { await loadOrders(); } catch { return; } if ((A.orders || []).map((o) => o.id + o.status).join() !== before) draw(); }, 20000);
 function Bookings() {
   const { esc, rub } = ctx;
   if (!A.bk) { loadBookings(); return '<div class="empty">Загружаем брони…</div>'; }
