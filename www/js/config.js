@@ -3,11 +3,11 @@
 // хранятся только в этом браузере, вход в админку — пароль DEMO_ADMIN_PASSWORD.
 // После создания проекта Supabase впишите сюда Project URL и anon public key.
 export const CONFIG = {
-  SUPABASE_URL: 'https://db.195-208-39-111.sslip.io',
+  SUPABASE_URL: 'https://db.patrikipab.ru',
   // Сервер — своя база в России (компьютер в пабе за облачным сервером в Москве, с 12.12.2026).
   // Адреса по порядку: api.patrikipab.ru (хостинг Reg.ru пересылает запросы), запасной — облачный сервер напрямую.
   // SUPABASE_URL нужен и для живых обновлений заказов в админке (websocket идёт напрямую, без Reg.ru).
-  API_URLS: ['https://api.patrikipab.ru', 'https://db.195-208-39-111.sslip.io'],
+  API_URLS: ['https://api.patrikipab.ru', 'https://db.patrikipab.ru'],
   // Публичный (publishable) ключ — его можно хранить в приложении, права ограничены правилами базы
   SUPABASE_ANON_KEY: 'sb_publishable_PhI0d9qM0Hp7KrERGKHQfg_668fWJMv',
 

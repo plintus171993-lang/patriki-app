@@ -2,7 +2,7 @@
 // Заказ уходит через серверную функцию `waiter` в iiko: на кассу (стол) и сразу на кухню (сервисная печать).
 // Без связи заказ остаётся в очереди на телефоне и уходит сам, когда связь вернётся.
 // Сначала российский адрес (api.patrikipab.ru — пересылка на хостинге Reg.ru), при обрыве связи — прямой адрес Supabase.
-const APIS = ['https://api.patrikipab.ru/functions/v1/waiter', 'https://db.195-208-39-111.sslip.io/functions/v1/waiter'];
+const APIS = ['https://api.patrikipab.ru/functions/v1/waiter', 'https://db.patrikipab.ru/functions/v1/waiter'];
 // Действия только на чтение — их можно безопасно повторить на запасном адресе даже после тайм-аута.
 // Отправку заказа и изменения повторяем на другом адресе, только если запрос точно не ушёл (нет соединения).
 const READ_ONLY = new Set(['bootstrap', 'history', 'occupied', 'status', 'stock', 'stock_all', 'stock_catalog', 'stock_orders',

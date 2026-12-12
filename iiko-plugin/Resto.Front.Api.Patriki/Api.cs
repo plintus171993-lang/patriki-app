@@ -346,7 +346,7 @@ namespace Resto.Front.Api.Patriki
            Основной адрес — российский (api.patrikipab.ru, пересылка на хостинге Reg.ru). Если до него нет
            соединения или пересылка ответила 502 (до Supabase запрос не дошёл) — повторяем напрямую в Supabase
            и 5 минут ходим туда сразу. Тайм-аут без ответа не повторяем: запрос мог дойти, операцию не задваиваем. */
-        internal const string FallbackBase = "https://db.195-208-39-111.sslip.io";
+        internal const string FallbackBase = "https://db.patrikipab.ru";
         private static DateTime directUntil = DateTime.MinValue;
 
         private static string Direct(string url, string action)
