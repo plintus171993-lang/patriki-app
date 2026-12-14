@@ -1074,8 +1074,8 @@ function Verify() {
         <p class="muted" id="in-wait" style="text-align:center;margin:0">${v.called ? 'Ждём ваш звонок…' : 'Номер действует'} ${left ? `· ${Math.floor(left / 60)}:${String(left % 60).padStart(2, '0')}` : ''}</p>`}
       <p class="error" role="alert" style="margin:0;text-align:center">${v.failed ? '' : esc(v.err || '')}</p>
       ${v.test ? '<p class="demo-banner" style="margin:0">Тестовый режим: звонить не нужно — нажмите «Позвонить», и номер подтвердится через несколько секунд.</p>' : ''}
-      <div class="or-line"><span>или</span></div>
-      <button type="button" class="btn btn-ghost btn-block" data-act="tg-start">${tgIcon} Через Telegram</button>
+      ${CONFIG.TG_LOGIN ? `<div class="or-line"><span>или</span></div>
+      <button type="button" class="btn btn-ghost btn-block" data-act="tg-start">${tgIcon} Через Telegram</button>` : ''}
     </main>`;
   }
   if (v.step === 'code') {
@@ -1111,8 +1111,8 @@ function Verify() {
       <p class="error" role="alert" style="margin:0"></p>
       <button type="submit" class="btn btn-accent btn-block">Подтвердить звонком</button>
       <span class="muted" style="font-size:12px;text-align:center;margin-top:-6px">Покажем номер — позвоните на него со своего телефона. Звонок бесплатный и сбросится сам.</span>
-      <div class="or-line"><span>или</span></div>
-      <button type="button" class="btn btn-ghost btn-block" data-act="tg-start">${tgIcon} Через Telegram</button>
+      ${CONFIG.TG_LOGIN ? `<div class="or-line"><span>или</span></div>
+      <button type="button" class="btn btn-ghost btn-block" data-act="tg-start">${tgIcon} Через Telegram</button>` : ''}
     </form>
   </main>`;
 }
@@ -1215,7 +1215,7 @@ async function startIncoming(p10, errEl, btn) {
     render();
   } catch (ex) {
     console.error(ex);
-    if (errEl) errEl.textContent = ex.message || 'Не получилось. Попробуйте через Telegram';
+    if (errEl) errEl.textContent = ex.message || 'Не получилось. Попробуйте ещё раз';
     else toast(ex.message || 'Не получилось', 4000);
     if (btn) { btn.disabled = false; btn.textContent = 'Подтвердить звонком'; }
   }
