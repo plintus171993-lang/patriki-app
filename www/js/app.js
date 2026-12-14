@@ -123,13 +123,14 @@ const verified = () => !!S.me?.verified;
 const CV = CONFIG.LEGAL.CONSENT_VERSION;
 const hasPdConsent = () => S.profile.pd_consent_version === CV || keep.get('pdConsent', '') === CV;
 // ссылка на документ: открывается поверх экрана, введённые данные не теряются
-const doc = (hash, text) => `<a href="legal/index.html#${hash}" data-act="doc" data-h="${hash}">${text}</a>`;
+const docUrl = (hash) => hash === 'consent' ? 'legal/consent/index.html' : `legal/index.html#${hash}`;
+const doc = (hash, text) => `<a href="${docUrl(hash)}" data-act="doc" data-h="${hash}">${text}</a>`;
 function docSheet(hash) {
   const wrap = document.createElement('div');
   wrap.className = 'sheet-wrap';
   wrap.innerHTML = `<div class="sheet doc-sheet" role="dialog" aria-modal="true" aria-label="Документ">
     <span class="grab"></span>
-    <iframe src="legal/index.html?embed=1#${hash}" title="Документ"></iframe>
+    <iframe src="${hash === 'consent' ? 'legal/consent/index.html?embed=1' : `legal/index.html?embed=1#${hash}`}" title="Документ"></iframe>
     <button type="button" class="btn btn-accent btn-block" data-close>Закрыть</button>
   </div>`;
   wrap.addEventListener('click', (e) => { if (e.target === wrap || e.target.closest('[data-close]')) wrap.remove(); });
@@ -1074,8 +1075,8 @@ function Verify() {
         <p class="muted" id="in-wait" style="text-align:center;margin:0">${v.called ? 'Ждём ваш звонок…' : 'Номер действует'} ${left ? `· ${Math.floor(left / 60)}:${String(left % 60).padStart(2, '0')}` : ''}</p>`}
       <p class="error" role="alert" style="margin:0;text-align:center">${v.failed ? '' : esc(v.err || '')}</p>
       ${v.test ? '<p class="demo-banner" style="margin:0">Тестовый режим: звонить не нужно — нажмите «Позвонить», и номер подтвердится через несколько секунд.</p>' : ''}
-      <div class="or-line"><span>или</span></div>
-      <button type="button" class="btn btn-ghost btn-block" data-act="tg-start">${tgIcon} Через Telegram</button>
+      ${CONFIG.TG_LOGIN ? `<div class="or-line"><span>или</span></div>
+      <button type="button" class="btn btn-ghost btn-block" data-act="tg-start">${tgIcon} Через Telegram</button>` : ''}
     </main>`;
   }
   if (v.step === 'code') {
@@ -1111,8 +1112,8 @@ function Verify() {
       <p class="error" role="alert" style="margin:0"></p>
       <button type="submit" class="btn btn-accent btn-block">Подтвердить звонком</button>
       <span class="muted" style="font-size:12px;text-align:center;margin-top:-6px">Покажем номер — позвоните на него со своего телефона. Звонок бесплатный и сбросится сам.</span>
-      <div class="or-line"><span>или</span></div>
-      <button type="button" class="btn btn-ghost btn-block" data-act="tg-start">${tgIcon} Через Telegram</button>
+      ${CONFIG.TG_LOGIN ? `<div class="or-line"><span>или</span></div>
+      <button type="button" class="btn btn-ghost btn-block" data-act="tg-start">${tgIcon} Через Telegram</button>` : ''}
     </form>
   </main>`;
 }
@@ -1215,7 +1216,7 @@ async function startIncoming(p10, errEl, btn) {
     render();
   } catch (ex) {
     console.error(ex);
-    if (errEl) errEl.textContent = ex.message || 'Не получилось. Попробуйте через Telegram';
+    if (errEl) errEl.textContent = ex.message || 'Не получилось. Попробуйте ещё раз';
     else toast(ex.message || 'Не получилось', 4000);
     if (btn) { btn.disabled = false; btn.textContent = 'Подтвердить звонком'; }
   }
@@ -1418,7 +1419,7 @@ function Info() {
     <nav class="menu-group" aria-label="Документы">
       ${[['offer', icon.info, 'Публичная оферта'], ['terms', icon.info, 'Пользовательское соглашение'], ['payment', icon.card, 'Оплата и возврат'],
          ['privacy', icon.id, 'Политика обработки персональных данных'], ['consent', icon.id, 'Согласие на обработку данных'], ['ads', icon.info, 'Согласие на рассылку']]
-        .map(([h, ic, t]) => `<a class="menu-row" href="legal/index.html#${h}"><span class="row">${ic}<span>${t}</span></span>${icon.chev}</a>`).join('')}
+        .map(([h, ic, t]) => `<a class="menu-row" href="${docUrl(h)}"><span class="row">${ic}<span>${t}</span></span>${icon.chev}</a>`).join('')}
     </nav>
     ${BUILD ? '<button type="button" class="btn btn-ghost btn-block" data-act="upd-check">Проверить обновления</button>' : ''}
     <footer class="info-foot">
