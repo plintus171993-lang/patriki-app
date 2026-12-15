@@ -209,8 +209,15 @@ async function frontReserve(venue: string, b: any) {
     staff_note: confirm ? `Касса iiko: ${b.table ? 'стол ' + String(b.table).slice(0, 60) : 'подтверждена'}` : 'Касса iiko: отклонена',
   };
   if (b.iiko_id) patch.iiko_reserve_id = String(b.iiko_id).slice(0, 64);
-  const { data, error } = await db.from('reservations').update(patch)
+  // плагин 2.4: id стола iiko — стол занят на время брони, Яндекс его не предложит (042-yandex-reservations.sql)
+  if (confirm && b.table_id) { patch.table_id = String(b.table_id).slice(0, 64); patch.table_label = String(b.table || '').slice(0, 80) || null; }
+  const upd = () => db.from('reservations').update(patch)
     .eq('id', b.id).eq('venue_id', venue).eq('status', 'new').select('number').maybeSingle();
+  let { data, error } = await upd();
+  if (error && /table_id|table_label/.test(error.message)) { // база ещё без 042 — без стола
+    delete patch.table_id; delete patch.table_label;
+    ({ data, error } = await upd());
+  }
   if (error) throw new Error(error.message);
   if (!data) throw new Error('Эту бронь уже обработали или гость её отменил');
   await venueChatNotify(venue, confirm
