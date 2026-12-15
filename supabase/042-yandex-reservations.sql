@@ -47,6 +47,7 @@ create table if not exists public.yandex_settings (
   place_id              text not null default 'patriki-petrogradka', -- Partner Reservation Place ID (сообщаем Яндексу)
   venue_id              text not null default 'petrogradka',
   table_ids             text[] not null default '{}',             -- id столов iiko, которые отдаём Яндексу
+  table_seats           jsonb not null default '{}',              -- {"<id стола>": мест} — в iiko у столов места не указаны
   hours                 jsonb not null default '{"1":["12:00","02:00"],"2":["12:00","02:00"],"3":["12:00","02:00"],"4":["12:00","02:00"],"5":["12:00","04:00"],"6":["12:00","04:00"],"7":["12:00","02:00"]}',
   closed_dates          date[] not null default '{}',             -- дни, когда брони не берём (31.12 и т.п.)
   step_min              int not null default 30,
@@ -58,6 +59,7 @@ create table if not exists public.yandex_settings (
   updated_at            timestamptz not null default now()
 );
 insert into public.yandex_settings (id) values (1) on conflict do nothing;
+alter table public.yandex_settings add column if not exists table_seats jsonb not null default '{}';
 
 -- журнал обмена с Яндексом (споры и сверка счетов)
 create table if not exists public.yandex_log (
@@ -81,7 +83,7 @@ language sql stable security definer set search_path = public as $$
   with s as (select * from yandex_settings where id = 1),
   lay as (
     select sec->>'id' as hall_id, sec->>'name' as hall_name, t->>'id' as id, t->>'name' as name,
-           coalesce(nullif(t->>'seats', '')::int, 0) as seats
+           coalesce((s.table_seats->>(t->>'id'))::int, nullif(nullif(t->>'seats', '')::int, 0), 4) as seats
     from s, waiter_cache c, jsonb_array_elements(c.data) sec, jsonb_array_elements(sec->'tables') t
     where c.key = 'pos_layout:' || s.venue_id
   )
@@ -364,7 +366,7 @@ commit;
 --  2) Столы для Яндекса (id — из waiter_cache 'pos_layout:petrogradka'):
 --     select sec->>'name' hall, t->>'name' tbl, t->>'seats' seats, t->>'id' id
 --       from waiter_cache, jsonb_array_elements(data) sec, jsonb_array_elements(sec->'tables') t where key = 'pos_layout:petrogradka';
---     update yandex_settings set table_ids = array['<id стола>', '<id стола>'], enabled = true;
+--     update yandex_settings set table_ids = array['<id>', '<id>'], table_seats = '{"<id>": 2, "<id>": 4}', enabled = true;
 --  3) Cron раз в минуту:
 --     select cron.schedule('yandex-tick', '* * * * *', $c$
 --       select net.http_post(url := 'http://api-gw:8000/functions/v1/yandex/cron/tick',
