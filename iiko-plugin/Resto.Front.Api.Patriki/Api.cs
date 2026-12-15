@@ -250,14 +250,47 @@ namespace Resto.Front.Api.Patriki
             return list.Where(r => !string.IsNullOrEmpty(r.Id)).ToList();
         }
 
+        /// <summary>2.4: брони из Яндекса — уже подтверждены сервером, кассе нужно показать их сотрудникам.</summary>
+        public static List<Request> YandexNotices(string venue)
+        {
+            var list = new List<Request>();
+            if (string.IsNullOrWhiteSpace(Config.Current.AnonKey)) return list;
+            object raw;
+            try
+            {
+                raw = RpcRaw("pos_ya_notices", new Dictionary<string, object> { ["p_key"] = Config.Current.PosKey, ["p_venue"] = venue });
+            }
+            catch (ApiException) { throw; }
+            catch (Exception ex)
+            {
+                // база ещё без обновления 042 — молча работаем без броней Яндекса
+                PluginContext.Log.Warn("Карта Патрики: брони Яндекса недоступны — " + ex.Message);
+                return list;
+            }
+            if (raw is System.Collections.IEnumerable items && !(raw is string))
+                foreach (var x in items) if (x is Dictionary<string, object> r) list.Add(Request.FromYandex(r));
+            return list.Where(r => !string.IsNullOrEmpty(r.Id)).ToList();
+        }
+
+        /// <summary>2.4: «сотрудники видели» (резерв iiko поставлен) или «отклонить» бронь Яндекса.</summary>
+        public static void YandexAck(string id, string decision, string staff, string iikoReserveId)
+        {
+            RpcRaw("pos_ya_ack", new Dictionary<string, object>
+            {
+                ["p_key"] = Config.Current.PosKey, ["p_venue"] = Config.Current.Venue, ["p_id"] = id,
+                ["p_decision"] = decision, ["p_staff"] = staff ?? "", ["p_iiko_reserve_id"] = iikoReserveId,
+            });
+        }
+
         /// <summary>Решение официанта: action = front-reserve | front-order, decision = confirm/decline | accept/decline.</summary>
-        public static Dictionary<string, object> Decide(string action, string id, string decision, string staff, string table, string iikoId, string iikoNumber)
+        public static Dictionary<string, object> Decide(string action, string id, string decision, string staff, string table, string iikoId, string iikoNumber, string tableId = null)
         {
             var body = new Dictionary<string, object>
             {
                 ["action"] = action, ["venue"] = Config.Current.Venue, ["id"] = id, ["decision"] = decision, ["staff"] = staff ?? "",
             };
             if (!string.IsNullOrEmpty(table)) body["table"] = table;
+            if (!string.IsNullOrEmpty(tableId)) body["table_id"] = tableId; // 2.4: стол занят — Яндекс его не предложит
             if (!string.IsNullOrEmpty(iikoId)) body["iiko_id"] = iikoId;
             if (!string.IsNullOrEmpty(iikoNumber)) body["iiko_number"] = iikoNumber;
             return Post(body);
@@ -315,6 +348,31 @@ namespace Resto.Front.Api.Patriki
                 rpcOffUntil = DateTime.Now.AddMinutes(10);
                 PluginContext.Log.Warn($"Карта Патрики: запрос к базе {fn} не прошёл ({ex.Message}) — 10 минут через серверную функцию");
                 return fallback();
+            }
+        }
+
+        /// <summary>2.4: RPC, который возвращает не объект (массив, строку) — ответ как есть.</summary>
+        internal static object RpcRaw(string fn, Dictionary<string, object> args)
+        {
+            var cfg = Config.Current;
+            var payload = Json.Serialize(args);
+            using (var res = SendWithFallback(RestBase + "/rest/v1/rpc/" + fn, u =>
+            {
+                var req = new HttpRequestMessage(HttpMethod.Post, u) { Content = new StringContent(payload, Encoding.UTF8, "application/json") };
+                req.Headers.Add("apikey", cfg.AnonKey);
+                req.Headers.TryAddWithoutValidation("Authorization", "Bearer " + cfg.AnonKey);
+                return req;
+            }, null))
+            {
+                var text = res.Content.ReadAsStringAsync().GetAwaiter().GetResult();
+                object d;
+                try { d = Json.Deserialize<object>(text); }
+                catch { throw new HttpRequestException($"База ответила {(int)res.StatusCode}"); }
+                if (res.IsSuccessStatusCode) return d;
+                var err = d as Dictionary<string, object> ?? new Dictionary<string, object>();
+                if (err.TryGetValue("code", out var code) && Convert.ToString(code) == "P0001")
+                    throw new ApiException(Str(err, "message") ?? "Ошибка сервера");
+                throw new HttpRequestException($"База ответила {(int)res.StatusCode}: {Str(err, "message")}");
             }
         }
 

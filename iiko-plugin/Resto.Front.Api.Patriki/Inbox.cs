@@ -64,6 +64,7 @@ namespace Resto.Front.Api.Patriki
             try
             {
                 var fresh = Api.Inbox(Config.Current.Venue);
+                fresh.AddRange(Api.YandexNotices(Config.Current.Venue)); // 2.4: брони из Яндекса
                 List<Request> newcomers;
                 lock (sync)
                 {
@@ -175,6 +176,7 @@ namespace Resto.Front.Api.Patriki
         {
             try
             {
+                if (r.Kind == RequestKind.Yandex) return ShowYandex(vm, r);
                 return r.Kind == RequestKind.Reservation ? ShowReservation(vm, r) : ShowOrder(vm, r);
             }
             catch (ApiException ex)
@@ -238,9 +240,66 @@ namespace Resto.Front.Api.Patriki
             string reserveId = null;
             try { reserveId = done.Get(stub)?.Id.ToString(); } catch { /* id не обязателен */ }
 
-            Api.Decide("front-reserve", r.Id, "confirm", StaffName(creds), TableLabel(table), reserveId, null);
+            Api.Decide("front-reserve", r.Id, "confirm", StaffName(creds), TableLabel(table), reserveId, null, table.Id.ToString());
             Forget(r.Id);
             vm.ShowOkPopup(r.Title, $"Бронь подтверждена.\n{r.StartsAt:dd.MM HH:mm}, {TableLabel(table)}, {r.Guests} чел.\nГость: {r.Name}, {r.Phone}");
+            return true;
+        }
+
+        /* ================= бронь из Яндекса (2.4) ================= */
+
+        /// <summary>
+        /// Бронь из Яндекса уже подтверждена сервером на конкретный стол. Касса сообщает сотрудникам
+        /// и ставит резерв iiko на этот стол — бронь видна на плане зала. Можно отклонить (гость увидит отказ в Яндексе).
+        /// </summary>
+        private bool ShowYandex(IViewManager vm, Request r)
+        {
+            var answer = vm.ShowYesNoCancelPopup(r.Title,
+                r.Details + "\n\nБронь уже подтверждена. Нажмите «Понятно» — касса поставит резерв на этот стол.",
+                "👌 Понятно", "❌ Отклонить", "Позже");
+            if (answer == null) return false;
+
+            var creds = Credentials(vm);
+            if (answer == false)
+            {
+                if (!vm.ShowYesNoPopup(r.Title, $"Отклонить бронь гостя {r.Name}?\nГость увидит в Яндексе, что бронь отменена.", "Отклонить", "Назад")) return false;
+                Api.YandexAck(r.Id, "decline", StaffName(creds), null);
+                Forget(r.Id);
+                PluginContext.Operations.AddNotificationMessage($"Бронь из Яндекса №{r.Number} отклонена", Sender, TimeSpan.FromSeconds(10));
+                return true;
+            }
+
+            // резерв iiko на стол брони
+            string reserveId = null, warn = "";
+            var table = PluginContext.Operations.GetHostTerminalRestaurantSections()
+                .SelectMany(s => s.Tables)
+                .FirstOrDefault(t => string.Equals(t.Id.ToString(), r.TableId, StringComparison.OrdinalIgnoreCase));
+            if (table == null)
+            {
+                warn = $"\n\n⚠ Стол «{r.TableLabel}» не найден на этой кассе — поставьте резерв вручную.";
+            }
+            else
+            {
+                try
+                {
+                    var es = PluginContext.Operations.CreateEditSession();
+                    var client = FindOrCreateClient(es, r.Name, string.IsNullOrWhiteSpace(r.Phone) ? "" : r.Phone, creds);
+                    var activity = Cut($"ЯНДЕКС, бронь №{r.Number}: {r.Guests} чел. {r.Comment}".Trim(), 160);
+                    Guid.TryParse(r.Id, out var externalId);
+                    var stub = es.CreateReserve(r.StartsAt, activity, client, new[] { table }, externalId);
+                    var done = PluginContext.Operations.SubmitChanges(es, creds);
+                    try { reserveId = done.Get(stub)?.Id.ToString(); } catch { /* id не обязателен */ }
+                }
+                catch (Exception ex)
+                {
+                    PluginContext.Log.Warn($"Заявки Патрики: резерв для брони Яндекса №{r.Number} не создан — {ex.Message}");
+                    warn = $"\n\n⚠ Резерв в iiko не поставился ({ex.Message}) — поставьте его на стол «{r.TableLabel}» вручную.";
+                }
+            }
+
+            Api.YandexAck(r.Id, "ok", StaffName(creds), reserveId);
+            Forget(r.Id);
+            vm.ShowOkPopup(r.Title, $"Бронь из Яндекса принята к сведению.\n{r.StartsAt:dd.MM HH:mm}, {r.TableLabel}, {r.Guests} чел.\nГость: {r.Name}{(string.IsNullOrWhiteSpace(r.Phone) ? "" : ", " + r.Phone)}" + warn);
             return true;
         }
 
@@ -403,13 +462,16 @@ namespace Resto.Front.Api.Patriki
 
         private static Resto.Front.Api.Editors.Stubs.IClientStub FindOrCreateClient(Resto.Front.Api.Editors.IEditSession es, string name, string phone, Resto.Front.Api.Data.Security.ICredentials creds)
         {
-            try
-            {
-                var existing = PluginContext.Operations.TryGetClientByPhone(phone, creds);
-                if (existing != null) return existing;
-            }
-            catch (Exception ex) { PluginContext.Log.Warn("Заявки Патрики: поиск гостя по телефону — " + ex.Message); }
-            var phones = new List<PhoneDto> { new PhoneDto { PhoneValue = phone, IsMain = true } };
+            var hasPhone = !string.IsNullOrWhiteSpace(phone);
+            if (hasPhone)
+                try
+                {
+                    var existing = PluginContext.Operations.TryGetClientByPhone(phone, creds);
+                    if (existing != null) return existing;
+                }
+                catch (Exception ex) { PluginContext.Log.Warn("Заявки Патрики: поиск гостя по телефону — " + ex.Message); }
+            // 2.4: в брони Яндекса телефона может не быть
+            var phones = hasPhone ? new List<PhoneDto> { new PhoneDto { PhoneValue = phone, IsMain = true } } : new List<PhoneDto>();
             return es.CreateClient(Guid.NewGuid(), string.IsNullOrWhiteSpace(name) ? "Гость" : Cut(name, 60), phones, null, DateTime.Now);
         }
 
@@ -418,7 +480,7 @@ namespace Resto.Front.Api.Patriki
 
     /* ================= данные заявки ================= */
 
-    internal enum RequestKind { Reservation, Order }
+    internal enum RequestKind { Reservation, Order, Yandex }
 
     internal sealed class OrderLine
     {
@@ -439,6 +501,10 @@ namespace Resto.Front.Api.Patriki
         // бронь
         public DateTime StartsAt;
         public int Guests;
+        // бронь из Яндекса (2.4): стол выбран сервером
+        public string TableId;
+        public string TableLabel;
+        public int DurationMin;
         // заказ
         public string Address;
         public string WhenText;
@@ -447,9 +513,12 @@ namespace Resto.Front.Api.Patriki
         public int Subtotal, DeliveryFee, Total, Points;
         public List<OrderLine> Lines = new List<OrderLine>();
 
-        public string Title => Kind == RequestKind.Reservation ? $"📅 Новая бронь №{Number}" : $"🛵 Новый заказ на доставку №{Number}";
+        public string Title => Kind == RequestKind.Yandex ? $"📲 Бронь из Яндекса №{Number}"
+            : Kind == RequestKind.Reservation ? $"📅 Новая бронь №{Number}" : $"🛵 Новый заказ на доставку №{Number}";
 
-        public string Headline => Kind == RequestKind.Reservation
+        public string Headline => Kind == RequestKind.Yandex
+            ? $"ЯНДЕКС №{Number}: {StartsAt:dd.MM HH:mm}, {TableLabel}, {Guests} чел., {Name}"
+            : Kind == RequestKind.Reservation
             ? $"Бронь №{Number}: {StartsAt:dd.MM HH:mm}, {Guests} чел., {Name}, {Phone}"
             : $"Доставка №{Number}: {Total} ₽, {Name}, {Phone}";
 
@@ -458,7 +527,16 @@ namespace Resto.Front.Api.Patriki
             get
             {
                 var sb = new StringBuilder();
-                if (Kind == RequestKind.Reservation)
+                if (Kind == RequestKind.Yandex)
+                {
+                    sb.AppendLine($"Когда: {StartsAt:dddd, dd.MM} в {StartsAt:HH:mm}" + (DurationMin > 0 ? $" ({DurationMin / 60.0:0.#} ч)" : ""));
+                    sb.AppendLine($"СТОЛ: {TableLabel}");
+                    sb.AppendLine($"Гостей: {Guests}");
+                    sb.AppendLine($"Имя: {Name}");
+                    if (!string.IsNullOrWhiteSpace(Phone)) sb.AppendLine($"Телефон: {Phone}");
+                    if (!string.IsNullOrWhiteSpace(Comment)) sb.AppendLine($"Комментарий: {Comment}");
+                }
+                else if (Kind == RequestKind.Reservation)
                 {
                     sb.AppendLine($"Когда: {StartsAt:dddd, dd.MM} в {StartsAt:HH:mm}");
                     sb.AppendLine($"Гостей: {Guests}");
@@ -507,6 +585,22 @@ namespace Resto.Front.Api.Patriki
             Name = Str(d, "name"),
             Phone = Str(d, "phone"),
             Comment = Str(d, "comment"),
+        };
+
+        public static Request FromYandex(Dictionary<string, object> d) => new Request
+        {
+            Kind = RequestKind.Yandex,
+            Id = Str(d, "id"),
+            Number = Long(d, "number"),
+            CreatedAt = Time(d, "created_at"),
+            StartsAt = Time(d, "starts_at"),
+            Guests = (int)Long(d, "guests"),
+            Name = Str(d, "name"),
+            Phone = Str(d, "phone"),
+            Comment = Str(d, "comment"),
+            TableId = Str(d, "table_id"),
+            TableLabel = Str(d, "table"),
+            DurationMin = (int)Long(d, "duration_min"),
         };
 
         public static Request FromOrder(Dictionary<string, object> d)
