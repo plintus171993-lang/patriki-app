@@ -637,7 +637,7 @@ function Bookings() {
       <div class="between"><b style="font-size:18px">${new Date(x.starts_at).toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit', timeZone: 'Europe/Moscow' })} · ${esc(x.guests)} чел.</b>
         <span class="status-pill ${x.status === 'new' ? 'new' : x.status === 'confirmed' ? 'done' : 'cancelled'}">${BK_RU[x.status] || esc(x.status)}</span></div>
       <span>${esc(x.name)} · <a href="tel:${esc(x.phone)}">${esc(ctx.fmtPhone(x.phone) || x.phone)}</a></span>
-      <span class="muted" style="font-size:13px">№${esc(x.number)} · ${esc(vn)}${x.comment ? ` · ${esc(x.comment)}` : ''}${x.deposit ? ` · депозит ${rub(x.deposit)} (${esc(x.payment_status)})` : ''}</span>
+      <span class="muted" style="font-size:13px">№${esc(x.number)}${x.source === 'yandex' ? ' · <b>Яндекс</b>' : ''}${x.table_label ? ` · ${esc(x.table_label)}` : ''} · ${esc(vn)}${x.comment ? ` · ${esc(x.comment)}` : ''}${x.deposit ? ` · депозит ${rub(x.deposit)} (${esc(x.payment_status)})` : ''}</span>
       ${['new', 'confirmed'].includes(x.status) ? `<div class="row" style="gap:8px;flex-wrap:wrap">
         ${x.status === 'new' ? `<button type="button" class="btn btn-accent btn-sm" data-a="bk" data-v="confirmed" data-id="${esc(x.id)}">Подтвердить</button>
         <button type="button" class="btn btn-ghost btn-sm" data-a="bk" data-v="declined" data-id="${esc(x.id)}">Нет мест</button>` : ''}
