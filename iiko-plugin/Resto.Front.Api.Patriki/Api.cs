@@ -282,6 +282,38 @@ namespace Resto.Front.Api.Patriki
             });
         }
 
+        /// <summary>2.5: брони из Яндекса, по которым пора спросить сотрудника «гость пришёл?».</summary>
+        public static List<Request> YandexCheckins(string venue)
+        {
+            var list = new List<Request>();
+            if (string.IsNullOrWhiteSpace(Config.Current.AnonKey)) return list;
+            object raw;
+            try
+            {
+                raw = RpcRaw("pos_ya_checkins", new Dictionary<string, object> { ["p_key"] = Config.Current.PosKey, ["p_venue"] = venue });
+            }
+            catch (ApiException) { throw; }
+            catch (Exception ex)
+            {
+                // база ещё без обновления 043 — работаем без опроса «пришёл?»
+                PluginContext.Log.Warn("Карта Патрики: опрос «гость пришёл?» недоступен — " + ex.Message);
+                return list;
+            }
+            if (raw is System.Collections.IEnumerable items && !(raw is string))
+                foreach (var x in items) if (x is Dictionary<string, object> r) list.Add(Request.FromYandexCheckin(r));
+            return list.Where(r => !string.IsNullOrEmpty(r.Id)).ToList();
+        }
+
+        /// <summary>2.5: ответ сотрудника по брони Яндекса: came | noshow | late.</summary>
+        public static void YandexCheckin(string reservationId, string answer, string staff)
+        {
+            RpcRaw("pos_ya_checkin", new Dictionary<string, object>
+            {
+                ["p_key"] = Config.Current.PosKey, ["p_venue"] = Config.Current.Venue, ["p_id"] = reservationId,
+                ["p_answer"] = answer, ["p_staff"] = staff ?? "",
+            });
+        }
+
         /// <summary>Решение официанта: action = front-reserve | front-order, decision = confirm/decline | accept/decline.</summary>
         public static Dictionary<string, object> Decide(string action, string id, string decision, string staff, string table, string iikoId, string iikoNumber, string tableId = null)
         {

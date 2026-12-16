@@ -65,6 +65,7 @@ namespace Resto.Front.Api.Patriki
             {
                 var fresh = Api.Inbox(Config.Current.Venue);
                 fresh.AddRange(Api.YandexNotices(Config.Current.Venue)); // 2.4: брони из Яндекса
+                fresh.AddRange(Api.YandexCheckins(Config.Current.Venue)); // 2.5: «гость пришёл?»
                 List<Request> newcomers;
                 lock (sync)
                 {
@@ -177,6 +178,7 @@ namespace Resto.Front.Api.Patriki
             try
             {
                 if (r.Kind == RequestKind.Yandex) return ShowYandex(vm, r);
+                if (r.Kind == RequestKind.YandexCheckin) return ShowCheckin(vm, r);
                 return r.Kind == RequestKind.Reservation ? ShowReservation(vm, r) : ShowOrder(vm, r);
             }
             catch (ApiException ex)
@@ -300,6 +302,49 @@ namespace Resto.Front.Api.Patriki
             Api.YandexAck(r.Id, "ok", StaffName(creds), reserveId);
             Forget(r.Id);
             vm.ShowOkPopup(r.Title, $"Бронь из Яндекса принята к сведению.\n{r.StartsAt:dd.MM HH:mm}, {r.TableLabel}, {r.Guests} чел.\nГость: {r.Name}{(string.IsNullOrWhiteSpace(r.Phone) ? "" : ", " + r.Phone)}" + warn);
+            return true;
+        }
+
+        /* ================= «гость пришёл?» по брони из Яндекса (2.5) ================= */
+
+        /// <summary>
+        /// Через 30 минут после начала брони Яндекса, если на столе брони нет заказа, касса спрашивает сотрудника.
+        /// Пришёл → Яндексу «гость пришёл» (платно). Не пришёл → «не пришёл» (бесплатно).
+        /// Опаздывает → спросим снова через 15 минут (телефон гостя — в окне, можно позвонить).
+        /// Если гостя посадили за другой стол — всё равно «Пришёл».
+        /// </summary>
+        private bool ShowCheckin(IViewManager vm, Request r)
+        {
+            var late = r.LateCount > 0 ? $"\nУже опаздывает: отмечали {r.LateCount} раз(а)." : "";
+            var text = $"Бронь на {r.StartsAt:HH:mm} ({r.StartsAt:dd.MM}), {r.TableLabel}, {r.Guests} чел.\n"
+                     + $"Гость: {r.Name}" + (string.IsNullOrWhiteSpace(r.Phone) ? "" : $"\nТелефон: {r.Phone}") + late
+                     + "\n\nНа столе брони нет заказа. Гость пришёл?"
+                     + "\n(Посадили за другой стол — тоже «Пришёл».)";
+            var answer = vm.ShowYesNoCancelPopup(r.Title, text, "✅ Пришёл", "❌ Не пришёл", "⏳ Опаздывает");
+            var creds = Credentials(vm);
+            var who = StaffName(creds);
+
+            if (answer == true)
+            {
+                Api.YandexCheckin(r.ReservationId, "came", who);
+                Forget(r.Id);
+                PluginContext.Operations.AddNotificationMessage($"Яндекс №{r.Number}: гость пришёл ✅", Sender, TimeSpan.FromSeconds(10));
+                return true;
+            }
+            if (answer == false)
+            {
+                if (!vm.ShowYesNoPopup(r.Title, $"Гость {r.Name} не пришёл?\nБронь снимется, в Яндекс уйдёт «гость не пришёл» — за неё не платим.", "Да, не пришёл", "Назад"))
+                    return false;
+                Api.YandexCheckin(r.ReservationId, "noshow", who);
+                Forget(r.Id);
+                PluginContext.Operations.AddNotificationMessage($"Яндекс №{r.Number}: гость не пришёл, бронь снята", Sender, TimeSpan.FromSeconds(10));
+                return true;
+            }
+            // «Опаздывает» (или окно закрыли) — спросим снова через 15 минут
+            Api.YandexCheckin(r.ReservationId, "late", who);
+            Forget(r.Id);
+            lock (sync) announced.Remove(r.Id); // через 15 минут — снова со звуком
+            PluginContext.Operations.AddNotificationMessage($"Яндекс №{r.Number}: опаздывает — спросим снова через 15 мин" + (string.IsNullOrWhiteSpace(r.Phone) ? "" : $". Позвоните: {r.Phone}"), Sender, TimeSpan.FromSeconds(20));
             return true;
         }
 
@@ -480,7 +525,7 @@ namespace Resto.Front.Api.Patriki
 
     /* ================= данные заявки ================= */
 
-    internal enum RequestKind { Reservation, Order, Yandex }
+    internal enum RequestKind { Reservation, Order, Yandex, YandexCheckin }
 
     internal sealed class OrderLine
     {
@@ -505,6 +550,9 @@ namespace Resto.Front.Api.Patriki
         public string TableId;
         public string TableLabel;
         public int DurationMin;
+        // «гость пришёл?» (2.5): Id = "chk:" + id брони, чтобы не путать с окном новой брони
+        public string ReservationId;
+        public int LateCount;
         // заказ
         public string Address;
         public string WhenText;
@@ -513,10 +561,13 @@ namespace Resto.Front.Api.Patriki
         public int Subtotal, DeliveryFee, Total, Points;
         public List<OrderLine> Lines = new List<OrderLine>();
 
-        public string Title => Kind == RequestKind.Yandex ? $"📲 Бронь из Яндекса №{Number}"
+        public string Title => Kind == RequestKind.YandexCheckin ? $"❓ Яндекс №{Number}: гость пришёл?"
+            : Kind == RequestKind.Yandex ? $"📲 Бронь из Яндекса №{Number}"
             : Kind == RequestKind.Reservation ? $"📅 Новая бронь №{Number}" : $"🛵 Новый заказ на доставку №{Number}";
 
-        public string Headline => Kind == RequestKind.Yandex
+        public string Headline => Kind == RequestKind.YandexCheckin
+            ? $"ЯНДЕКС №{Number}: гость пришёл? {StartsAt:HH:mm}, {TableLabel}, {Name}"
+            : Kind == RequestKind.Yandex
             ? $"ЯНДЕКС №{Number}: {StartsAt:dd.MM HH:mm}, {TableLabel}, {Guests} чел., {Name}"
             : Kind == RequestKind.Reservation
             ? $"Бронь №{Number}: {StartsAt:dd.MM HH:mm}, {Guests} чел., {Name}, {Phone}"
@@ -602,6 +653,17 @@ namespace Resto.Front.Api.Patriki
             TableLabel = Str(d, "table"),
             DurationMin = (int)Long(d, "duration_min"),
         };
+
+        public static Request FromYandexCheckin(Dictionary<string, object> d)
+        {
+            var r = FromYandex(d);
+            r.Kind = RequestKind.YandexCheckin;
+            r.ReservationId = r.Id;
+            r.Id = string.IsNullOrEmpty(r.Id) ? "" : "chk:" + r.Id;
+            r.LateCount = (int)Long(d, "late_count");
+            r.CreatedAt = r.StartsAt; // в очереди — по времени брони
+            return r;
+        }
 
         public static Request FromOrder(Dictionary<string, object> d)
         {
