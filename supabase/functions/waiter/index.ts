@@ -217,8 +217,18 @@ async function loadStop(c: Ctx) {
   return out;
 }
 
-const stopList = (v: string, maxAge: number, force = false): Promise<Record<string, number>> =>
-  v === HOME ? cached('stop', maxAge, async () => loadStop(await ctx(v)), force).catch(() => ({})) : Promise.resolve({});
+// Стоп-лист ведут на кассе: плагин 2.6+ присылает его вместе со снимком столов (pos_stop:<точка>).
+// Ответ — остатки: «id блюда» или «id блюда|id размера» → сколько осталось (0 — стоп).
+// Облако — только пока на кассе Петроградки старый плагин.
+async function stopList(v: string, maxAge: number, force = false): Promise<Record<string, number>> {
+  const { data } = await db.from('waiter_cache').select('data').eq('key', 'pos_stop:' + v).maybeSingle();
+  if (Array.isArray(data?.data)) {
+    const out: Record<string, number> = {};
+    for (const x of data!.data as any[]) if (x?.id) out[x.sizeId ? `${x.id}|${x.sizeId}` : x.id] = Number(x.left || 0);
+    return out;
+  }
+  return v === HOME ? cached('stop', maxAge, async () => loadStop(await ctx(v)), force).catch(() => ({})) : {};
+}
 
 async function alive(v: string) {
   if (await mode() === 'plugin') {
@@ -470,6 +480,9 @@ async function pos(req: Request, a: string, b: any) {
     // плагин 1.4+: схема залов кассы (id столов кассы) — приложение берёт столы отсюда
     const layout = b.tables._layout;
     delete b.tables._layout;
+    const stop = b.tables._stop; // плагин 2.6+
+    delete b.tables._stop;
+    if (Array.isArray(stop)) await db.from('waiter_cache').upsert({ key: 'pos_stop:' + v, data: stop, updated_at: now });
     if (Array.isArray(layout) && layout.length) await db.from('waiter_cache').upsert({ key: 'pos_layout:' + v, data: layout, updated_at: now });
     await db.from('waiter_cache').upsert({ key: 'pos_tables:' + v, data: b.tables, updated_at: now });
   }
@@ -888,8 +901,8 @@ Deno.serve(async (req) => {
         return json({ venue: staff.venue, stop, alive: isAlive });
       }
       case 'occupied': {
-        const [occ, isAlive] = await Promise.all([occupied(staff.venue), alive(staff.venue)]);
-        return json({ venue: staff.venue, occ: occ.tables, age: occ.age, alive: isAlive });
+        const [occ, isAlive, stop] = await Promise.all([occupied(staff.venue), alive(staff.venue), stopList(staff.venue, 30)]);
+        return json({ venue: staff.venue, occ: occ.tables, age: occ.age, alive: isAlive, stop });
       }
       case 'table_orders': return json(await tableOrders(b, staff.venue));
       case 'send': return json(await send(staff, b));

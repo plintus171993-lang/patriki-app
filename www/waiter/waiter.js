@@ -92,7 +92,35 @@ const products = () => {
   for (const g of S.data?.menu?.groups || []) for (const it of g.items) if (!m.has(it.id)) m.set(it.id, { ...it, group: g.name });
   return m;
 };
-const isStop = (id) => S.data?.stop && Object.prototype.hasOwnProperty.call(S.data.stop, id) && S.data.stop[id] <= 0;
+// стоп-лист кассы: «блюдо» или «блюдо|размер» → остаток; null — блюда в стоп-листе нет, продаём сколько угодно
+function leftOf(id, sizeId) {
+  const st = S.data?.stop || {};
+  const v = [id, sizeId ? `${id}|${sizeId}` : null].filter((k) => k && Object.prototype.hasOwnProperty.call(st, k)).map((k) => Number(st[k]));
+  return v.length ? Math.max(0, Math.min(...v)) : null;
+}
+// блюдо целиком: с размерами — в стопе, только если закончились все; остаток показываем, когда он один
+function leftAll(p) {
+  if (!p.sizes?.length) return leftOf(p.id, p.sizeId);
+  const v = p.sizes.map((s) => leftOf(p.id, s.id));
+  if (v.every((x) => x !== null && x <= 0)) return 0;
+  return leftOf(p.id);
+}
+const isStop = (id, sizeId) => { const l = leftOf(id, sizeId); return l !== null && l <= 0; };
+const fmtLeft = (n) => String(Math.round(n * 1000) / 1000).replace('.', ',');
+// сколько такого блюда уже набрано в корзине стола (кроме строки skip)
+const taken = (items, id, sizeId, skip) => items.reduce((a, i) => a + (i !== skip && i.productId === id && (!sizeId || i.sizeId === sizeId) ? i.amount : 0), 0);
+// что в корзине больше нельзя продать: [{name, left, want}]
+function shortage(items) {
+  const out = []; const seen = new Set();
+  for (const i of items) {
+    const k = `${i.productId}|${i.sizeId || ''}`; if (seen.has(k)) continue; seen.add(k);
+    const left = leftOf(i.productId, i.sizeId), want = taken(items, i.productId, i.sizeId);
+    if (left !== null && want > left) out.push({ name: i.name, left, want, productId: i.productId, sizeId: i.sizeId });
+  }
+  for (const i of items) for (const m of i.mods || []) if (isStop(m.id)) out.push({ name: `${i.name}: ${m.name}`, left: 0, want: i.amount });
+  return out;
+}
+const shortText = (x) => x.left > 0 ? `${x.name} — осталось ${fmtLeft(x.left)}` : `${x.name} — закончилось`;
 const cart = (tid) => (S.carts[tid] ||= { items: [], guests: 0 });
 const cartCount = (tid) => (S.carts[tid]?.items || []).reduce((s, i) => s + i.amount, 0);
 const lineSum = (i) => (i.price + (i.mods || []).reduce((a, m) => a + m.price * (m.amount || 1), 0)) * i.amount;
@@ -137,19 +165,42 @@ async function refreshOcc() {
     const d = await api('occupied');
     if (await checkVenue(d.venue)) return;
     S.occ = d.occ || null;
+    if (S.data && d.stop) { S.data.stop = d.stop; LS.set('data', S.data); }
     if (S.data && d.alive != null) S.data.alive = d.alive;
     if (S.view === 'tables' && $sheet.hidden) render();
   } catch { /* тихо */ }
 }
 const ago = (m) => m == null ? '' : m < 60 ? `${m} мин` : `${Math.floor(m / 60)} ч ${String(m % 60).padStart(2, '0')}`;
 
+// стоп-лист: пока открыт стол — каждые 6 с. Экран перерисовываем, только если что-то изменилось,
+// и не трогаем, пока официант печатает в поиске или открыто окно (список обновится на следующем круге)
+let stopShown = '';
 async function refreshStop() {
-  if (!S.token) return;
-  try { const d = await api('stop'); if (await checkVenue(d.venue)) return; if (S.data) { S.data.stop = d.stop || {}; S.data.alive = d.alive; LS.set('data', S.data); } render(); } catch { /* тихо */ }
+  if (!S.token || document.hidden || !['table', 'history'].includes(S.view)) return;
+  try {
+    const d = await api('stop');
+    if (await checkVenue(d.venue)) return;
+    if (!S.data) return;
+    S.data.stop = d.stop || {}; S.data.alive = d.alive; LS.set('data', S.data);
+    const k = JSON.stringify([d.stop, d.alive]);
+    if (k === stopShown || !$sheet.hidden || S.view !== 'table') return;
+    stopShown = k;
+    const list = $app.querySelector('.list');
+    if (S.tab === 'menu' && list) list.innerHTML = listHtml(); // поиск и прокрутка на месте
+  } catch { /* тихо */ }
 }
 
 /* ---------------- очередь отправки ---------------- */
 let flushing = false;
+const notes = []; // «закончилось, пока набирали»: официант должен увидеть и сказать гостю
+function showNotes() {
+  if (!notes.length || !$sheet.hidden) return;
+  const n = notes.shift();
+  const part = /Закончилось|Нет в меню/.test(n.note), stuck = /Не ушёл на кухню/.test(n.note);
+  vibrate([60, 60, 60]);
+  openSheet(`<h2>${esc(n.table)}: ${part ? 'заказ принят не полностью' : 'проверьте заказ'}</h2><div class="banner warn" style="margin:12px 0">${esc(n.note)}</div><div class="sub">${stuck ? 'Заказ на кассе, но кухня его не получила.' : part ? 'Остальное на кассе и на кухне.' : ''}${part ? ' Предупредите гостя.' : ''}</div><div style="height:14px"></div><button class="btn" data-a="ok">Понятно</button>`, (a) => { if (a === 'ok') { closeSheet(); setTimeout(showNotes, 200); } });
+}
+setInterval(showNotes, 1500);
 async function flush() {
   if (flushing || !S.token) return;
   flushing = true;
@@ -168,7 +219,7 @@ async function flush() {
       if ((q.state === 'sent' || q.state === 'slow') && q.correlationId) {
         try {
           const st = await api('status', { correlationId: q.correlationId });
-          if (st.state === 'Success') { q.state = 'ok'; q.doneAt = Date.now(); toast(`${q.tableLabel}: ${st.number ? 'заказ №' + st.number : 'заказ'} на кассе и на кухне ✓${st.note ? '. ' + st.note : ''}`, st.note ? '' : 'ok'); vibrate(40); if (S.table === q.tableId) setTimeout(loadTableOrders, 1500); }
+          if (st.state === 'Success') { q.state = 'ok'; q.doneAt = Date.now(); if (st.note) notes.push({ table: q.tableLabel, note: st.note }); toast(`${q.tableLabel}: ${st.number ? 'заказ №' + st.number : 'заказ'} на кассе и на кухне ✓${st.note ? '. ' + st.note : ''}`, st.note ? '' : 'ok'); vibrate(40); if (S.table === q.tableId) setTimeout(loadTableOrders, 1500); }
           else if (st.state === 'Error') { q.state = 'error'; q.error = st.error; toast(`${q.tableLabel}: касса не приняла — ${st.error}`, 'err'); vibrate([60, 60, 60]); }
           else q.wait = st.waiting || null;
           save();
@@ -182,7 +233,7 @@ async function flush() {
   } finally { flushing = false; render(); }
 }
 setInterval(() => { if (S.queue.some((q) => ['queued', 'offline', 'sent', 'slow'].includes(q.state))) flush(); }, 2500);
-setInterval(refreshStop, 60000);
+setInterval(refreshStop, 6000);
 setInterval(refreshOcc, 10000);
 addEventListener('online', () => flush());
 document.addEventListener('visibilitychange', () => { if (!document.hidden) { flush(); refreshStop(); refreshOcc(); checkUpdate(); } });
@@ -397,9 +448,9 @@ function listHtml() {
   const c = S.carts[S.table]?.items || [];
   const inCart = (id) => c.filter((i) => i.productId === id).reduce((s, i) => s + i.amount, 0);
   const item = (it) => {
-    const st = isStop(it.id), q = inCart(it.id);
+    const left = leftAll(it), st = left !== null && left <= 0, q = inCart(it.id);
     return `<button class="it ${st ? 'stop' : ''}" data-p="${it.id}">
-      <span class="n">${esc(it.name)}${st ? '<small>стоп-лист</small>' : it.open ? '<small>свободная цена</small>' : it.mods?.some((g) => g.items.length > 1) || it.sizes ? '<small>с выбором</small>' : ''}</span>
+      <span class="n">${esc(it.name)}${st ? '<small>стоп</small>' : left !== null ? `<small class="few">осталось ${fmtLeft(left)}</small>` : it.open ? '<small>свободная цена</small>' : it.mods?.some((g) => g.items.length > 1) || it.sizes ? '<small>с выбором</small>' : ''}</span>
       <span class="p">${it.open && !it.price ? 'цена ✎' : rub(it.price)}</span>${q ? `<span class="q">${q}</span>` : ''}</button>`;
   };
   if (S.q.trim()) {
@@ -458,7 +509,7 @@ function menuProduct(i) {
 const repeatable = (i) => !!menuProduct(i);
 function repeatItem(i) {
   const p = menuProduct(i); if (!p) return toast('Этой позиции нет в меню приложения', 'err');
-  if (isStop(p.id)) return toast('Позиция в стоп-листе', 'err');
+  if (leftAll(p) === 0) return toast(`${p.name}: закончилось`, 'err');
   const one = Number(i.amount) > 0 ? Math.round((Number(i.sum) / Number(i.amount)) * 100) / 100 : 0;
   // модификаторы — те же, что у позиции на столе (по id, если касса прислала, иначе по названию)
   const want = (i.modIds && i.modIds.length ? i.modIds : (i.mods || []).map(norm));
@@ -487,7 +538,7 @@ function repeatItem(i) {
 /* ---------- добавление позиции ---------- */
 function addProduct(pid) {
   const p = products().get(pid); if (!p) return;
-  if (isStop(pid)) { toast('Позиция в стоп-листе', 'err'); return; }
+  if (leftAll(p) === 0) { toast(`${p.name}: закончилось`, 'err'); return; }
   if (p.open) return openPrice(p);
   if (p.mods?.length || p.sizes?.length) return openMods(p);
   pushItem({ productId: p.id, name: p.name, price: p.price, sizeId: p.sizeId, amount: 1, mods: [] });
@@ -508,8 +559,16 @@ function openPrice(p) {
   });
   setTimeout(() => $sheet.querySelector('#op')?.focus(), 50);
 }
+// хватает ли остатка на ещё add порций; если нет — говорим сколько есть
+function enough(items, i, add) {
+  const left = leftOf(i.productId, i.sizeId);
+  if (left === null || taken(items, i.productId, i.sizeId) + add <= left) return true;
+  toast(left > 0 ? `${i.name}: осталось только ${fmtLeft(left)}` : `${i.name}: закончилось`, 'err');
+  return false;
+}
 function pushItem(item) {
   const c = cart(S.table);
+  if (!enough(c.items, item, item.amount)) return;
   const same = c.items.find((i) => i.productId === item.productId && i.sizeId === item.sizeId && !i.comment && i.price === item.price && !!i.open === !!item.open && JSON.stringify(i.mods) === JSON.stringify(item.mods));
   if (same) same.amount += item.amount; else c.items.push({ key: uid(), ...item });
   save(); vibrate();
@@ -518,9 +577,10 @@ function pushItem(item) {
 }
 
 function openMods(p, extra = {}) {
-  let size = p.sizes ? (p.sizes.find((s) => s.id === p.sizeId) || p.sizes[0]) : null;
+  const okSizes = (p.sizes || []).filter((s) => !isStop(p.id, s.id));
+  let size = p.sizes ? (okSizes.find((s) => s.id === p.sizeId) || okSizes[0] || p.sizes[0]) : null;
   const sel = {}; // groupId → Set(modId)
-  for (const g of p.mods || []) { sel[g.id] = new Set(); if ((g.def > 0 || (g.min === 1 && g.max === 1)) && g.items.length === 1) sel[g.id].add(g.items[0].id); }
+  for (const g of p.mods || []) { sel[g.id] = new Set(); if ((g.def > 0 || (g.min === 1 && g.max === 1)) && g.items.length === 1 && !isStop(g.items[0].id)) sel[g.id].add(g.items[0].id); }
   // нечего выбирать (только обязательные одиночные модификаторы) — сразу в заказ
   if (!p.sizes && (p.mods || []).every((g) => g.items.length === 1 && sel[g.id].size === 1 && g.min >= 1)) {
     const mods = p.mods.map((g) => ({ id: g.items[0].id, groupId: g.group ? g.id : null, name: g.items[0].name, price: g.items[0].price, amount: 1 }));
@@ -531,9 +591,9 @@ function openMods(p, extra = {}) {
     const ok = (p.mods || []).every((g) => sel[g.id].size >= g.min);
     openSheet(`
       <h2>${esc(p.name)}</h2><div class="sub">${rub(price)}</div>
-      ${p.sizes ? `<div class="mg">Размер</div>${p.sizes.map((s) => `<button class="opt ${size?.id === s.id ? 'on' : ''}" data-size="${s.id}"><span class="n">${esc(s.name || 'Обычный')}</span><span>${rub(s.price)}</span></button>`).join('')}` : ''}
+      ${p.sizes ? `<div class="mg">Размер</div>${p.sizes.map((s) => `<button class="opt ${size?.id === s.id ? 'on' : ''}" data-size="${s.id}" ${isStop(p.id, s.id) ? 'disabled' : ''}><span class="n">${esc(s.name || 'Обычный')}${isStop(p.id, s.id) ? ' · стоп' : ''}</span><span>${rub(s.price)}</span></button>`).join('')}` : ''}
       ${(p.mods || []).map((g) => `<div class="mg">${esc(g.name)} <small>${g.min ? 'обязательно' : 'по желанию'}${g.max > 1 ? `, до ${g.max}` : ''}</small></div>
-        ${g.items.map((m) => `<button class="opt ${sel[g.id].has(m.id) ? 'on' : ''}" data-g="${g.id}" data-m="${m.id}"><span class="n">${esc(m.name)}</span>${m.price ? `<span>+${rub(m.price)}</span>` : ''}</button>`).join('')}`).join('')}
+        ${g.items.map((m) => `<button class="opt ${sel[g.id].has(m.id) ? 'on' : ''}" data-g="${g.id}" data-m="${m.id}" ${isStop(m.id) ? 'disabled' : ''}><span class="n">${esc(m.name)}${isStop(m.id) ? ' · стоп' : ''}</span>${m.price ? `<span>+${rub(m.price)}</span>` : ''}</button>`).join('')}`).join('')}
       <div style="height:14px"></div>
       <button class="btn" data-a="add" ${ok ? '' : 'disabled'}>Добавить · ${rub(price)}</button>`, (a, b) => {
       if (b.dataset.size) { size = p.sizes.find((s) => s.id === b.dataset.size); return draw(); }
@@ -561,6 +621,7 @@ function openCart() {
     <h2>${esc(tableLabel(t))}</h2>
     <div class="sub">${oo ? `Дозаказ к открытому заказу №${esc(oo.number)}` : 'Новый заказ на стол'}</div>
     ${oo ? '' : `<div class="guests"><span>Гостей</span><div class="stepper"><button data-gu="-1">−</button><b>${c.guests || '—'}</b><button data-gu="1">+</button></div></div>`}
+    ${shortage(c.items).map((x) => `<div class="banner" style="margin:0 0 8px">${esc(shortText(x))}</div>`).join('')}
     ${c.items.map((i) => `<div class="ci">
       <div class="l1"><span class="n">${esc(i.name)}</span>
         <div class="stepper"><button data-dec="${i.key}">−</button><b>${i.amount}</b><button data-inc="${i.key}">+</button></div></div>
@@ -573,7 +634,7 @@ function openCart() {
     <button class="btn danger" data-a="clear">Очистить</button>`, (a, b) => {
     const it = (k) => c.items.find((i) => i.key === k);
     if (b.dataset.gu) { c.guests = Math.max(0, Math.min(50, (c.guests || 0) + Number(b.dataset.gu))); save(); return openCart(); }
-    if (b.dataset.inc) { it(b.dataset.inc).amount++; save(); return openCart(); }
+    if (b.dataset.inc) { const x = it(b.dataset.inc); if (!enough(c.items, x, 1)) return; x.amount++; save(); return openCart(); }
     if (b.dataset.dec) { const x = it(b.dataset.dec); x.amount--; if (x.amount <= 0) c.items = c.items.filter((i) => i !== x); save(); return openCart(); }
     if (b.dataset.cm) {
       const x = it(b.dataset.cm); const v = prompt('Комментарий для кухни', x.comment || '');
@@ -587,8 +648,8 @@ function openCart() {
 function sendCart() {
   const t = tableById(S.table); const c = cart(S.table); const oo = openOrder();
   if (!c.items.length) return;
-  const stopped = c.items.filter((i) => isStop(i.productId));
-  if (stopped.length) { toast('В стоп-листе: ' + stopped.map((i) => i.name).join(', '), 'err'); return; }
+  const short = shortage(c.items);
+  if (short.length) { toast(short.map(shortText).join(', ') + '. Поправьте заказ', 'err'); return openCart(); }
   const job = {
     clientId: uid(), venue: S.venue || undefined, tableId: S.table, tableLabel: tableLabel(t), orderId: oo?.id || null, guests: c.guests || 0,
     items: c.items.map(({ key, ...i }) => i), state: 'queued', createdAt: Date.now(),
