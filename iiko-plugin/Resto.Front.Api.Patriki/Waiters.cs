@@ -250,8 +250,10 @@ namespace Resto.Front.Api.Patriki
                 var table = FindTable(o);
                 if (table == null) throw new InvalidOperationException($"Стол «{o.Table}» не найден на этой кассе");
 
-                var lines = new List<(WaiterLine line, IProduct product, IProductSize size)>();
+                var lines = new List<(WaiterLine line, IProduct product, IProductSize size, decimal amount)>();
                 var missing = new List<string>();
+                var stopped = new List<string>(); // 2.6: закончилось, пока официант набирал заказ
+                var stop = StopList.Now();
                 Dictionary<string, IProduct> byName = null;
                 foreach (var l in o.Lines)
                 {
@@ -267,8 +269,12 @@ namespace Resto.Front.Api.Patriki
                     IProductSize size = null;
                     if (l.SizeId.HasValue) { try { size = os.GetProductSizeById(l.SizeId.Value); } catch { size = null; } }
                     if (size == null && p.Scale != null) size = p.Scale.DefaultSize ?? os.GetProductScaleSizes(p.Scale).FirstOrDefault();
-                    lines.Add((l, p, size));
+                    var can = stop.Take(p, size, l.Amount);
+                    if (can < l.Amount) stopped.Add(can > 0 ? $"{p.Name} (есть {StopList.Num(can)} из {StopList.Num(l.Amount)})" : p.Name);
+                    if (can > 0) lines.Add((l, p, size, can));
                 }
+                if (lines.Count == 0 && stopped.Count > 0)
+                    throw new InvalidOperationException("Закончилось: " + string.Join(", ", stopped) + (missing.Count > 0 ? ". Нет в меню кассы: " + string.Join(", ", missing) : ""));
                 if (lines.Count == 0) throw new InvalidOperationException("Позиций нет в меню кассы: " + string.Join(", ", missing));
 
                 IUser waiter = null;
@@ -296,9 +302,9 @@ namespace Resto.Front.Api.Patriki
                     for (var g = 2; g <= Math.Min(o.Guests, 20); g++) es.AddOrderGuest(Guid.NewGuid(), "Гость " + g, orderStub);
                 }
 
-                foreach (var (line, product, size) in lines)
+                foreach (var (line, product, size, amount) in lines)
                 {
-                    var item = es.AddOrderProductItem(line.Amount, product, orderStub, guest, size);
+                    var item = es.AddOrderProductItem(amount, product, orderStub, guest, size);
                     if (!string.IsNullOrWhiteSpace(line.Comment))
                     {
                         try { es.ChangeOrderItemComment(Inbox.Cut(line.Comment, 200), orderStub, item); }
@@ -321,7 +327,8 @@ namespace Resto.Front.Api.Patriki
                 var orderId = created != null ? result.Get(created).Id : open.Id;
                 var number = os.GetOrderById(orderId).Number;
                 var kind = open != null ? "add" : "create";
-                var note = missing.Count > 0 ? "Нет в меню кассы: " + string.Join(", ", missing) + "." : "";
+                var note = ((stopped.Count > 0 ? "Закончилось: " + string.Join(", ", stopped) + ". " : "") +
+                            (missing.Count > 0 ? "Нет в меню кассы: " + string.Join(", ", missing) + "." : "")).Trim();
                 var t1 = DateTime.Now;
 
                 var rec = new DoneOrder { At = DateTime.Now, OrderId = orderId, Number = number, Kind = kind, Note = note };
@@ -430,6 +437,8 @@ namespace Resto.Front.Api.Patriki
         {
             var map = new Dictionary<string, object>();
             try { map["_layout"] = Layout(); } catch (Exception ex) { PluginContext.Log.Warn("Официанты Патрики: схема залов — " + ex.Message); }
+            var stop = StopList.Build();
+            if (stop != null) map["_stop"] = stop; // стоп-лист: изменился — уходит на сервер в ближайшие 2 с
             foreach (var o in PluginContext.Operations.GetOrders())
             {
                 if (o.Status != OrderStatus.New && o.Status != OrderStatus.Bill) continue;
