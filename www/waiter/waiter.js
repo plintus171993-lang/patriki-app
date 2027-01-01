@@ -32,6 +32,8 @@ const S = {
   carts: LS.get('carts', {}),          // tableId → {items:[], guests}
   queue: LS.get('queue', []),          // неотправленные / ждущие подтверждения кассы
   section: LS.get('section', null),
+  venue: LS.get('venue', null),         // где сотрудник работает сейчас (задаёт управляющий)
+  venues: LS.get('venues', []),
   view: 'tables', table: null, tab: 'menu', group: null, q: '',
   tableOrders: null, loadingOrders: false,
 };
@@ -96,8 +98,32 @@ const cartCount = (tid) => (S.carts[tid]?.items || []).reduce((s, i) => s + i.am
 const lineSum = (i) => (i.price + (i.mods || []).reduce((a, m) => a + m.price * (m.amount || 1), 0)) * i.amount;
 const cartSum = (tid) => (S.carts[tid]?.items || []).reduce((s, i) => s + lineSum(i), 0);
 
+const venueName = (id) => (S.venues || []).find((v) => v.id === id)?.name || '';
+// управляющий перевёл сотрудника: столы, меню и касса — другой точки. Набранное на столах прежней точки
+// убираем (на новую кассу оно уйти не должно), неотправленные заказы помечаем, чтобы официант их увидел.
+function venueChanged(was, now) {
+  S.carts = {}; S.section = null; LS.del('section');
+  for (const q of S.queue) if (['queued', 'offline'].includes(q.state) && q.venue !== now) { q.state = 'error'; q.error = 'Вас перевели в другое заведение — заказ не отправлен'; }
+  save(); closeSheet(); S.view = 'tables'; S.table = null; stock = null; stockAll = null; stockOrders = null; stockSec = '';
+  if (was) toast(`Теперь вы работаете: ${venueName(now) || now}`, 'ok');
+}
+let switching = false;
+async function checkVenue(v) { // v — место работы из короткого ответа сервера
+  if (!v || !S.venue || v === S.venue || switching) return false;
+  switching = true;
+  try { await loadData(); } catch { /* повторим при следующем ответе */ } finally { switching = false; }
+  render();
+  return true;
+}
 async function loadData(force = false) {
   const d = await api('bootstrap', { force });
+  S.venues = d.venues || []; LS.set('venues', S.venues);
+  if (d.venue) {
+    // до обновления приложение точку не запоминало: все работали на Петроградке
+    const was = S.venue || (S.data ? 'petrogradka' : null);
+    S.venue = d.venue; LS.set('venue', S.venue);
+    if (was !== d.venue) venueChanged(was, d.venue);
+  }
   S.data = { tables: d.tables, menu: d.menu, stop: d.stop || {}, alive: d.alive, at: Date.now() };
   S.occ = d.occ || null;
   S.staff = d.staff; LS.set('staff', S.staff); LS.set('data', S.data);
@@ -109,6 +135,7 @@ async function refreshOcc() {
   if (!S.token || document.hidden || S.view !== 'tables' || !$sheet.hidden) return;
   try {
     const d = await api('occupied');
+    if (await checkVenue(d.venue)) return;
     S.occ = d.occ || null;
     if (S.data && d.alive != null) S.data.alive = d.alive;
     if (S.view === 'tables' && $sheet.hidden) render();
@@ -118,7 +145,7 @@ const ago = (m) => m == null ? '' : m < 60 ? `${m} мин` : `${Math.floor(m / 6
 
 async function refreshStop() {
   if (!S.token) return;
-  try { const d = await api('stop'); if (S.data) { S.data.stop = d.stop || {}; S.data.alive = d.alive; LS.set('data', S.data); } render(); } catch { /* тихо */ }
+  try { const d = await api('stop'); if (await checkVenue(d.venue)) return; if (S.data) { S.data.stop = d.stop || {}; S.data.alive = d.alive; LS.set('data', S.data); } render(); } catch { /* тихо */ }
 }
 
 /* ---------------- очередь отправки ---------------- */
@@ -130,7 +157,7 @@ async function flush() {
     for (const q of S.queue) {
       if (q.state === 'queued' || q.state === 'offline') {
         try {
-          const r = await api('send', { clientId: q.clientId, tableId: q.tableId, tableLabel: q.tableLabel, orderId: q.orderId || null, guests: q.guests, items: q.items });
+          const r = await api('send', { clientId: q.clientId, venue: q.venue || undefined, tableId: q.tableId, tableLabel: q.tableLabel, orderId: q.orderId || null, guests: q.guests, items: q.items });
           q.correlationId = r.correlationId; q.state = 'sent'; q.sentAt = Date.now(); save();
         } catch (e) {
           if (e.offline) { q.state = 'offline'; save(); break; }
@@ -241,7 +268,7 @@ function statusLine() {
   const pend = S.queue.filter((q) => ['queued', 'offline'].includes(q.state)).length;
   const cls = a === true ? 'on' : a === false ? 'off' : '';
   const txt = a === true ? 'касса на связи' : a === false ? 'касса не на связи' : 'статус кассы неизвестен';
-  return `<small><span class="dot ${cls}"></span>${esc(S.staff?.name || '')} · ${txt}${pend ? ` · в очереди ${pend}` : ''}</small>`;
+  return `<small><span class="dot ${cls}"></span>${esc(S.staff?.name || '')}${venueName(S.venue) ? ' · ' + esc(venueName(S.venue)) : ''} · ${txt}${pend ? ` · в очереди ${pend}` : ''}</small>`;
 }
 
 function renderTables() {
@@ -289,7 +316,7 @@ async function reload() {
 function openMainMenu() {
   openSheet(`
     <h2>${esc(S.staff?.name || '')}</h2>
-    <div class="sub">${S.staff?.role === 'manager' ? 'Управляющий' : 'Официант'}</div>
+    <div class="sub">${S.staff?.role === 'manager' ? 'Управляющий' : 'Официант'}${venueName(S.venue) ? ' · ' + esc(venueName(S.venue)) : ''}</div>
     <div class="menu-list">
       <button data-a="history">Мои заказы за смену</button>
       ${can('stock_view') ? '<button data-a="stock">Склад: остатки и заказ</button>' : ''}
@@ -563,7 +590,7 @@ function sendCart() {
   const stopped = c.items.filter((i) => isStop(i.productId));
   if (stopped.length) { toast('В стоп-листе: ' + stopped.map((i) => i.name).join(', '), 'err'); return; }
   const job = {
-    clientId: uid(), tableId: S.table, tableLabel: tableLabel(t), orderId: oo?.id || null, guests: c.guests || 0,
+    clientId: uid(), venue: S.venue || undefined, tableId: S.table, tableLabel: tableLabel(t), orderId: oo?.id || null, guests: c.guests || 0,
     items: c.items.map(({ key, ...i }) => i), state: 'queued', createdAt: Date.now(),
   };
   S.queue.push(job);
@@ -599,29 +626,32 @@ function renderHistory() {
 let staffList = null, staffNote = '';
 async function loadStaff(force = false) {
   staffList = null; render();
-  try { const r = await api('staff_list', { force }); staffList = r.staff || []; staffNote = r.iikoError ? 'iiko не ответил: ' + r.iikoError : ''; }
+  try { const r = await api('staff_list', { force }); staffList = r.staff || []; if (r.venues?.length) S.venues = r.venues; staffNote = r.iikoError ? 'iiko не ответил: ' + r.iikoError : ''; }
   catch (e) { staffList = { error: e.message }; }
   render();
 }
 function renderStaff() {
   const act = Array.isArray(staffList) ? staffList.filter((s) => s.active) : [];
+  // по точкам: сразу видно, кто где работает, перевод — одной кнопкой
+  const byVenue = (S.venues.length ? S.venues : [{ id: null, name: '' }]).map((v) => ({ ...v, list: act.filter((s) => !v.id || s.venue === v.id) }));
   const off = Array.isArray(staffList) ? staffList.filter((s) => !s.active) : [];
   const row = (s) => `<div class="hi" style="${s.active ? '' : 'opacity:.45'}"><span class="n">${esc(s.name)}<small>${s.role === 'manager' ? 'управляющий' : 'официант'}${s.role !== 'manager' && (s.perms || []).length ? ' · склад: ' + permText(s.perms) : ''}${s.iiko_employee_id ? ' · из iiko' : ''}${s.active ? '' : ' · отключён'}</small></span>
-      <button class="badge" data-edit="${s.id}">${s.active ? 'Изменить' : 'Вернуть'}</button>${s.active ? `<button class="badge err" data-off="${s.id}">Откл.</button>` : ''}</div>`;
+      ${s.active && S.venues.length > 1 ? `<button class="badge q" data-move="${s.id}">Перевести</button>` : ''}<button class="badge" data-edit="${s.id}">${s.active ? 'Изменить' : 'Вернуть'}</button>${s.active ? `<button class="badge err" data-off="${s.id}">Откл.</button>` : ''}</div>`;
   $app.innerHTML = `
   <div class="top"><button class="ib" data-a="back">←</button><h1>Сотрудники</h1><button class="ib" data-a="sync" aria-label="Обновить из iiko">↻</button></div>
   <div style="padding:12px 16px 0" class="row"><button class="btn" data-a="fromIiko">＋ Из сотрудников iiko</button></div>
   <div style="padding:10px 16px 0" class="row"><button class="btn ghost" data-a="add">＋ Вручную</button></div>
   ${staffNote ? `<div class="banner warn">${esc(staffNote)}</div>` : ''}
   <div class="hist" style="margin-top:8px">${staffList === null ? '<div class="empty"><span class="spin"></span></div>' : staffList.error ? `<div class="empty">${esc(staffList.error)}</div>` :
-    act.map(row).join('') + (off.length ? `<div class="gh">Отключены</div>${off.map(row).join('')}` : '')}</div>
-  <div class="empty mini" style="padding:16px">ПИН — 4–6 цифр, у каждого свой. Уволенный в iiko сотрудник отключается здесь автоматически, отключённый сразу выходит из приложения.</div>`;
+    byVenue.map((v) => `${v.name ? `<div class="gh">${esc(v.name)} · ${v.list.length}</div>` : ''}${v.list.map(row).join('') || '<div class="empty mini">Никого нет</div>'}`).join('') + (off.length ? `<div class="gh">Отключены</div>${off.map(row).join('')}` : '')}</div>
+  <div class="empty mini" style="padding:16px">ПИН — 4–6 цифр, у каждого свой. Уволенный в iiko сотрудник отключается здесь автоматически, отключённый сразу выходит из приложения. После перевода столы, меню и касса другой точки появятся у сотрудника сами, ПИН остаётся прежним.</div>`;
   $app.onclick = async (e) => {
     const b = e.target.closest('button'); if (!b) return;
     if (b.dataset.a === 'back') { S.view = 'tables'; return render(); }
     if (b.dataset.a === 'sync') return loadStaff(true);
     if (b.dataset.a === 'add') return editStaff(null);
     if (b.dataset.a === 'fromIiko') return pickIiko();
+    if (b.dataset.move) return moveStaff(staffList.find((s) => s.id === b.dataset.move));
     if (b.dataset.edit) return editStaff(staffList.find((s) => s.id === b.dataset.edit));
     if (b.dataset.off) {
       const s = staffList.find((x) => x.id === b.dataset.off);
@@ -629,6 +659,14 @@ function renderStaff() {
       try { await api('staff_disable', { id: s.id }); toast('Отключён', 'ok'); loadStaff(); } catch (er) { toast(er.message, 'err'); }
     }
   };
+}
+function moveStaff(s) {
+  openSheet(`<h2>${esc(s.name)}</h2><div class="sub">Сейчас: ${esc(venueName(s.venue) || '—')}. Где будет работать?</div>
+    ${S.venues.map((v) => `<button class="opt ${v.id === s.venue ? 'on' : ''}" data-venue="${esc(v.id)}"><span class="n">${esc(v.name)}</span></button>`).join('')}`, async (a, b) => {
+    const v = b.dataset.venue; if (!v) return;
+    closeSheet(); if (v === s.venue) return;
+    try { await api('staff_update', { id: s.id, venue: v }); toast(`${s.name}: ${venueName(v)}`, 'ok'); loadStaff(); } catch (er) { toast(er.message, 'err'); }
+  });
 }
 async function pickIiko() {
   openSheet('<h2>Сотрудники iiko</h2><div class="sub">Загружаю список…</div><div class="empty"><span class="spin"></span></div>');
@@ -661,6 +699,7 @@ function editStaff(s, pre = null) {
   const name = s?.name || pre?.name || '';
   let role = s?.role || pre?.role || 'waiter';
   const perms = new Set(s?.perms || []);
+  let venue = s?.venue || null; // у нового — выбрать обязательно
   const iikoId = s?.iiko_employee_id || pre?.iikoEmployeeId || null;
   const existing = !!(s && s.active !== false);
   let nm = name, pinv = '';
@@ -670,6 +709,8 @@ function editStaff(s, pre = null) {
     <div class="sub">${iikoId ? 'Сотрудник из iiko · ' : ''}${existing ? 'ПИН можно не менять — оставьте поле пустым' : 'задайте ПИН для входа'}</div>
     <input class="field" id="sn" placeholder="Имя в приложении" value="${esc(nm)}" maxlength="60">
     <input class="field" id="sp" placeholder="${existing ? 'Новый ПИН (необязательно)' : 'ПИН (4–6 цифр)'}" inputmode="numeric" maxlength="6" autocomplete="off" value="${esc(pinv)}">
+    ${S.venues.length ? `<div class="mg">Где работает <small>— столы, меню и касса этой точки</small></div>
+    ${S.venues.map((v) => `<button class="opt ${venue === v.id ? 'on' : ''}" data-venue="${esc(v.id)}"><span class="n">${esc(v.name)}</span></button>`).join('')}` : ''}
     <div class="mg">Роль</div>
     <button class="opt ${role !== 'manager' ? 'on' : ''}" data-role="waiter"><span class="n">Официант / бармен</span></button>
     <button class="opt ${role === 'manager' ? 'on' : ''}" data-role="manager"><span class="n">Управляющий</span><span class="mini">всё, включая склад и ПИН-коды</span></button>
@@ -678,6 +719,7 @@ function editStaff(s, pre = null) {
     ${PERM_OPTS.map(([k, n, d]) => `<button class="opt ${perms.has(k) ? 'on' : ''}" data-perm="${k}"><span class="n">${perms.has(k) ? '☑' : '☐'} ${n}<br><span class="mini">${d}</span></span></button>`).join('')}`}
     <div style="height:14px"></div><button class="btn" data-a="save">Сохранить</button>`, async (a, b) => {
       nm = $sheet.querySelector('#sn').value; pinv = $sheet.querySelector('#sp').value;
+      if (b.dataset.venue) { venue = b.dataset.venue; return draw(); }
       if (b.dataset.role) { role = b.dataset.role; return draw(); }
       if (b.dataset.perm) {
         const k = b.dataset.perm;
@@ -688,14 +730,15 @@ function editStaff(s, pre = null) {
       if (a !== 'save') return;
       const n2 = nm.trim(), p2 = pinv.trim(), pl = role === 'manager' ? [] : [...perms];
       if (!n2) return toast('Введите имя', 'err');
+      if (S.venues.length && !venue) return toast('Выберите, где работает сотрудник', 'err');
       if (pl.length && !SEC_OPTS.some(([k]) => pl.includes(k))) return toast('Отметьте раздел склада: бар или кухня', 'err');
       if ((!existing || p2) && !/^[0-9]{4,6}$/.test(p2)) return toast('ПИН — от 4 до 6 цифр', 'err');
       try {
         if (existing && !p2) {
-          await api('staff_update', { id: s.id, name: n2, role, perms: pl });
+          await api('staff_update', { id: s.id, name: n2, role, perms: pl, venue: venue || undefined });
           closeSheet(); toast('Сохранено', 'ok');
         } else {
-          await api('staff_save', { id: s?.id || null, name: n2, pin: p2, role, perms: pl, ...(iikoId ? { iikoEmployeeId: iikoId, iikoName: pre?.name || s?.iiko_name || n2 } : {}) });
+          await api('staff_save', { id: s?.id || null, name: n2, pin: p2, role, perms: pl, venue: venue || undefined, ...(iikoId ? { iikoEmployeeId: iikoId, iikoName: pre?.name || s?.iiko_name || n2 } : {}) });
           closeSheet(); toast(`Сохранено. ПИН ${n2}: ${p2}`, 'ok');
         }
         loadStaff();

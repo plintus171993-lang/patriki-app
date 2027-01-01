@@ -17,9 +17,9 @@
 //   send {clientId, tableId, tableLabel, orderId?, guests?, items[]} → {correlationId, orderId, logId}
 //   status {correlationId}              → {state, error?}
 //   history                             → {orders}
-//   staff_list / staff_iiko / staff_save {id?, name, pin, role, iikoEmployeeId?} / staff_disable {id} — только управляющий
+//   staff_list / staff_iiko / staff_save {id?, name, pin, role, venue, iikoEmployeeId?} / staff_disable {id} — только управляющий
 //   (staff_iiko — сотрудники из iiko; уволенный в iiko сотрудник отключается в приложении сам)
-//   staff_update {id, role, perms} — роль и права без смены ПИН (только управляющий)
+//   staff_update {id, role?, perms?, name?, venue?} — роль, права и место работы без смены ПИН (только управляющий)
 //
 // Склад (024-stock.sql) — остатки с сервера iiko (iiko_server_url / _login / _password):
 //   stock {force?}                → {items, stores, at, perms, sections} — права stock_view / stock_order / stock_setup,
@@ -63,7 +63,20 @@ async function secret(key: string) {
 }
 
 async function mode() { return ((await secret('waiter_mode')) || 'plugin').toLowerCase(); }
-async function venue() { return (await secret('waiter_venue')) || 'petrogradka'; }
+// Заведение — у сотрудника (waiter_staff.venue): управляющий меняет его в карточке, и приложение сразу
+// переключается на столы, меню, кассу и склад другой точки. Касса сама называет своё заведение в pos_poll.
+const HOME = 'petrogradka'; // ключи и кэш без приставки — её; у остальных точек «ключ:заведение»
+const ck = (key: string, v: string) => (v === HOME ? key : key + ':' + v);
+const vsecret = (key: string, v: string) => secret(ck(key, v));
+async function venues(): Promise<{ id: string; name: string }[]> {
+  const { data } = await db.from('venues').select('id, name').order('sort');
+  return data || [];
+}
+async function checkVenue(v: unknown): Promise<string> {
+  const id = String(v || '');
+  if (!(await venues()).some((x) => x.id === id)) throw new HttpError(400, 'Выберите, где работает сотрудник');
+  return id;
+}
 
 /* ---------------- iiko Cloud API ---------------- */
 let token = '', tokenAt = 0;
@@ -116,7 +129,11 @@ async function cached<T>(key: string, maxAgeSec: number, load: () => Promise<T>,
 }
 
 type Ctx = { org: string; tg: string };
-async function ctx(): Promise<Ctx> {
+// Ключ iikoCloud официантов видит только Петроградку. Остальным точкам облако не нужно: столы, меню и
+// заказы идут через плагин кассы; нет в облаке только стоп-листа.
+const NO_CLOUD = 'Касса этого заведения ещё не прислала столы и меню. Проверьте, что на ней запущен iikoFront';
+async function ctx(v: string): Promise<Ctx> {
+  if (v !== HOME) throw new HttpError(503, NO_CLOUD);
   return cached('ctx', 3600, async () => {
     const o = await iiko('1/organizations', { returnAdditionalInfo: false, includeDisabled: false });
     const org = o.organizations?.[0]?.id;
@@ -141,9 +158,9 @@ async function loadTables(c: Ctx) {
 }
 
 // столы с кассы (плагин присылает схему залов) — их id совпадают с кассой, в отличие от облака
-async function posLayout() {
+async function posLayout(v: string) {
   if ((await mode()) !== 'plugin') return null;
-  const { data } = await db.from('waiter_cache').select('data').eq('key', 'pos_layout:' + await venue()).maybeSingle();
+  const { data } = await db.from('waiter_cache').select('data').eq('key', 'pos_layout:' + v).maybeSingle();
   const l = data?.data as any[] | undefined;
   if (!Array.isArray(l) || !l.length) return null;
   return l.map((s: any) => ({ id: s.id, name: s.name, tables: (s.tables || []).map((t: any) => ({ id: t.id, number: t.number, name: t.name || String(t.number) })) }))
@@ -184,9 +201,9 @@ async function loadMenu(c: Ctx) {
 }
 
 // меню с кассы (плагин 1.8+) — один в один как на кассе, включая «свободные» блюда; облачное меню — запасной вариант
-async function posMenu() {
+async function posMenu(v: string) {
   if ((await mode()) !== 'plugin') return null;
-  const { data } = await db.from('waiter_cache').select('data, updated_at').eq('key', 'pos_menu:' + await venue()).maybeSingle();
+  const { data } = await db.from('waiter_cache').select('data, updated_at').eq('key', 'pos_menu:' + v).maybeSingle();
   const m = data?.data as any;
   if (!m || !Array.isArray(m.groups) || !m.groups.length) return null;
   if (Date.now() - new Date(data!.updated_at).getTime() > 3 * 24 * 3600 * 1000) return null; // касса давно не присылала
@@ -200,12 +217,16 @@ async function loadStop(c: Ctx) {
   return out;
 }
 
-async function alive(c: Ctx) {
+const stopList = (v: string, maxAge: number, force = false): Promise<Record<string, number>> =>
+  v === HOME ? cached('stop', maxAge, async () => loadStop(await ctx(v)), force).catch(() => ({})) : Promise.resolve({});
+
+async function alive(v: string) {
   if (await mode() === 'plugin') {
-    const { data } = await db.from('waiter_cache').select('updated_at').eq('key', 'pos_seen:' + await venue()).maybeSingle();
+    const { data } = await db.from('waiter_cache').select('updated_at').eq('key', 'pos_seen:' + v).maybeSingle();
     return !!data && Date.now() - new Date(data.updated_at).getTime() < 90 * 1000;
   }
   try {
+    const c = await ctx(v);
     const a = await iiko('1/terminal_groups/is_alive', { organizationIds: [c.org], terminalGroupIds: [c.tg] }, 10);
     const s = (a.isAliveStatus || []).find((x: any) => x.terminalGroupId === c.tg);
     return s ? !!s.isAlive : null; // null — iiko не знает
@@ -257,14 +278,14 @@ async function waitCommand(org: string, correlationId: string, maxMs = 8000) {
 }
 
 /* ---------------- авторизация ---------------- */
-type Staff = { id: string; name: string; role: string; perms: string[] };
+type Staff = { id: string; name: string; role: string; perms: string[]; venue: string };
 async function session(req: Request): Promise<Staff> {
   const t = req.headers.get('x-waiter-token') || '';
   if (!t) throw new HttpError(401, 'Нужен вход по ПИН');
-  const { data } = await db.from('waiter_sessions').select('expires_at, waiter_staff(id, name, role, active, perms)').eq('token', t).maybeSingle();
+  const { data } = await db.from('waiter_sessions').select('expires_at, waiter_staff(id, name, role, active, perms, venue)').eq('token', t).maybeSingle();
   const s: any = data?.waiter_staff;
   if (!data || !s?.active || new Date(data.expires_at).getTime() < Date.now()) throw new HttpError(401, 'Сессия закончилась, войдите снова');
-  return { id: s.id, name: s.name, role: s.role, perms: s.perms || [] };
+  return { id: s.id, name: s.name, role: s.role, perms: s.perms || [], venue: s.venue || HOME };
 }
 
 async function login(req: Request, pin: string) {
@@ -282,8 +303,8 @@ async function login(req: Request, pin: string) {
   const tok = crypto.randomUUID() + crypto.randomUUID().replaceAll('-', '');
   await db.from('waiter_sessions').insert({ token: tok, staff_id: s.id });
   await db.from('waiter_sessions').delete().lt('expires_at', new Date().toISOString());
-  const { data: me } = await db.from('waiter_staff').select('perms').eq('id', s.id).maybeSingle();
-  return { token: tok, name: s.name, role: s.role, perms: effPerms({ ...s, perms: me?.perms || [] }) };
+  const { data: me } = await db.from('waiter_staff').select('perms, venue').eq('id', s.id).maybeSingle();
+  return { token: tok, name: s.name, role: s.role, venue: me?.venue || HOME, perms: effPerms({ ...s, perms: me?.perms || [] }) };
 }
 
 /* ---------------- заказы ---------------- */
@@ -316,10 +337,14 @@ async function send(staff: Staff, b: any) {
       mods: (i.mods || []).map((m: any) => ({ id: m.id, groupId: m.groupId || null, name: String(m.name || '').slice(0, 120), amount: Number(m.amount || 1), price: Number(m.price || 0) })),
     }));
     if (!b.tableId) throw new HttpError(400, 'Не выбран стол');
+    // сотрудника перевели, а на телефоне остался заказ прежней точки — на чужую кассу он уйти не должен
+    const layout = await posLayout(staff.venue);
+    const here = layout?.some((s: any) => s.tables.some((t: any) => t.id === b.tableId));
+    if ((b.venue && b.venue !== staff.venue) || (layout && !here)) throw new HttpError(409, 'Этот стол в другом заведении. Обновите столы и наберите заказ заново');
     const total = items.reduce((s: number, i: any) => s + (i.price + i.mods.reduce((a: number, m: any) => a + m.price * m.amount, 0)) * i.amount, 0);
     const { data: me } = await db.from('waiter_staff').select('iiko_employee_id').eq('id', staff.id).maybeSingle();
     const row = {
-      client_id: clientId, staff_id: staff.id, kind: 'create', table_id: b.tableId, venue: await venue(),
+      client_id: clientId, staff_id: staff.id, kind: 'create', table_id: b.tableId, venue: staff.venue,
       table_label: b.tableLabel ? String(b.tableLabel).slice(0, 60) : null, guests: Number(b.guests) > 0 ? Math.min(Number(b.guests), 50) : null,
       waiter_iiko_id: me?.iiko_employee_id || null, status: 'queued', error: null, taken_at: null, payload: items, total, updated_at: new Date().toISOString(),
     };
@@ -329,7 +354,7 @@ async function send(staff: Staff, b: any) {
     if (error) throw new Error(error.message);
     return { correlationId: saved.id, orderId: null, logId: saved.id };
   }
-  const c = await ctx();
+  const c = await ctx(staff.venue);
   const items = orderItems(b.items);
   const total = items.reduce((s, i) => s + i.price * i.amount + (i.modifiers || []).reduce((a: number, m: any) => a + m.price * m.amount * i.amount, 0), 0);
   let correlationId = '', orderId = b.orderId || null;
@@ -357,7 +382,7 @@ async function send(staff: Staff, b: any) {
   return { correlationId, orderId, logId: saved?.id };
 }
 
-async function status(b: any) {
+async function status(b: any, v: string) {
   if (await mode() === 'plugin') {
     const { data } = await db.from('waiter_orders').select('status, error, iiko_number, created_at').eq('id', b.correlationId).maybeSingle();
     if (!data) return { state: 'Error', error: 'Заказ не найден' };
@@ -365,7 +390,7 @@ async function status(b: any) {
     if (data.status === 'error') return { state: 'Error', error: data.error || 'Касса не приняла заказ' };
     return { state: 'InProgress', error: null, waiting: data.status === 'queued' ? 'queued' : 'taken' };
   }
-  const c = await ctx();
+  const c = await ctx(v);
   const s = await iiko('1/commands/status', { organizationId: c.org, correlationId: b.correlationId });
   const err = s.state === 'Error' ? (s.exception?.message || s.errorReason || 'Касса не приняла заказ') : null;
   if (s.state !== 'InProgress') {
@@ -374,15 +399,15 @@ async function status(b: any) {
   return { state: s.state, error: err };
 }
 
-async function tableOrders(b: any) {
+async function tableOrders(b: any, v: string) {
   if (!b.tableId) throw new HttpError(400, 'Не выбран стол');
   if (await mode() === 'plugin') {
-    const { data } = await db.from('waiter_cache').select('data, updated_at').eq('key', 'pos_tables:' + await venue()).maybeSingle();
+    const { data } = await db.from('waiter_cache').select('data, updated_at').eq('key', 'pos_tables:' + v).maybeSingle();
     const age = data ? Math.round((Date.now() - new Date(data.updated_at).getTime()) / 1000) : null;
     const orders = ((data?.data as any)?.[b.tableId] || []) as any[];
     return { orders, age };
   }
-  const c = await ctx();
+  const c = await ctx(v);
   // попросить кассу выгрузить заказы стола в облако, затем прочитать
   try {
     const init = await iiko('1/order/init_by_table', { organizationId: c.org, terminalGroupId: c.tg, tableIds: [b.tableId] });
@@ -403,9 +428,9 @@ async function tableOrders(b: any) {
 
 /* ---------- занятые столы (по снимку открытых заказов с кассы) ---------- */
 // время открытия заказа касса присылает по своим часам (Москва) без пояса
-async function occupied() {
+async function occupied(v: string) {
   if (await mode() !== 'plugin') return { tables: null, age: null };
-  const { data } = await db.from('waiter_cache').select('data, updated_at').eq('key', 'pos_tables:' + await venue()).maybeSingle();
+  const { data } = await db.from('waiter_cache').select('data, updated_at').eq('key', 'pos_tables:' + v).maybeSingle();
   if (!data) return { tables: null, age: null };
   const age = Math.round((Date.now() - new Date(data.updated_at).getTime()) / 1000);
   if (age > 300) return { tables: null, age }; // касса давно молчит — не знаем
@@ -429,7 +454,7 @@ async function pos(req: Request, a: string, b: any) {
   const key = req.headers.get('x-pos-key') || '';
   const want = await secret('pos_api_key');
   if (!key || !want || key !== want) throw new HttpError(403, 'Неверный ключ кассы');
-  const v = String(b.venue || await venue());
+  const v = String(b.venue || HOME);
   const now = new Date().toISOString();
   if (a === 'pos_result') {
     const upd: any = { status: b.ok ? 'ok' : 'error', error: b.ok ? (b.error ? String(b.error).slice(0, 500) : null) : String(b.error || 'Ошибка на кассе').slice(0, 500), updated_at: now };
@@ -492,8 +517,8 @@ function need(s: Staff, perm: string) {
 }
 
 // iikoServer API: каждый вход занимает лицензию — поэтому вход → запросы → выход сразу.
-async function iikoServer<T>(work: (get: (path: string, q?: Record<string, string>) => Promise<string>) => Promise<T>): Promise<T> {
-  const [url, login, pass] = await Promise.all([secret('iiko_server_url'), secret('iiko_server_login'), secret('iiko_server_password')]);
+async function iikoServer<T>(v: string, work: (get: (path: string, q?: Record<string, string>) => Promise<string>) => Promise<T>): Promise<T> {
+  const [url, login, pass] = await Promise.all([vsecret('iiko_server_url', v), vsecret('iiko_server_login', v), vsecret('iiko_server_password', v)]);
   if (!url || !login || !pass) throw new Error('Не заданы доступы к серверу iiko (app_secrets.iiko_server_url / _login / _password)');
   const base = url.replace(/\/+$/, '').replace(/\/api$/, '') + '/api/';
   const sha1 = /^[0-9a-f]{40}$/i.test(pass) ? pass.toLowerCase()
@@ -521,8 +546,9 @@ async function iikoServer<T>(work: (get: (path: string, q?: Record<string, strin
 // Сначала с сервера iiko; если у пользователя нет права на номенклатуру — из облака iiko
 // (ключ официантов): id товаров там те же самые.
 type Catalog = { products: Record<string, { name: string; unit: string; type: string; group: string }>; stores: { id: string; name: string }[]; source?: string };
-async function loadCatalogServer(): Promise<Catalog> {
-  return iikoServer(async (get) => {
+async function loadCatalogServer(v: string): Promise<Catalog> {
+  const dep = await secret('iiko_department_id:' + v);
+  return iikoServer(v, async (get) => {
     const [pr, un, gr, st] = await Promise.all([
       get('v2/entities/products/list', { includeDeleted: 'false' }),
       get('v2/entities/list', { rootType: 'MeasureUnit', includeDeleted: 'false' }).catch(() => '[]'),
@@ -536,18 +562,18 @@ async function loadCatalogServer(): Promise<Catalog> {
       if (p.deleted) continue;
       products[p.id] = { name: String(p.name || '').trim(), unit: units.get(p.mainUnit) || '', type: String(p.type || ''), group: groups.get(p.parent) || '' };
     }
-    return { products, stores: parseStores(st), source: 'server' };
+    return { products, stores: parseStores(st, dep), source: 'server' };
   });
 }
 // склады отдаются в XML: <corporateItemDto><id>…</id><name>…</name><type>STORE</type>
-function parseStores(st: string) {
+function parseStores(st: string, dep = '') {
   return [...st.matchAll(/<corporateItemDto>([\s\S]*?)<\/corporateItemDto>/g)]
-    .map((m) => ({ id: (m[1].match(/<id>([^<]+)<\/id>/) || [])[1], name: (m[1].match(/<name>([^<]*)<\/name>/) || [])[1], type: (m[1].match(/<type>([^<]+)<\/type>/) || [])[1] }))
-    .filter((x) => x.id && (!x.type || x.type === 'STORE'))
+    .map((m) => ({ id: (m[1].match(/<id>([^<]+)<\/id>/) || [])[1], name: (m[1].match(/<name>([^<]*)<\/name>/) || [])[1], type: (m[1].match(/<type>([^<]+)<\/type>/) || [])[1], parent: (m[1].match(/<parentId>([^<]+)<\/parentId>/) || [])[1] }))
+    .filter((x) => x.id && (!dep || !x.parent || x.parent === dep) && (!x.type || x.type === 'STORE'))
     .map((x) => ({ id: x.id!, name: (x.name || '').replace(/&quot;/g, '"').replace(/&amp;/g, '&') }));
 }
-async function loadCatalogCloud(): Promise<Catalog> {
-  const c = await ctx();
+async function loadCatalogCloud(v: string): Promise<Catalog> {
+  const c = await ctx(v);
   const n = await iiko('1/nomenclature', { organizationId: c.org }, 60);
   const groups = new Map<string, string>((n.groups || []).map((g: any) => [g.id, g.name]));
   const products: Catalog['products'] = {};
@@ -557,18 +583,19 @@ async function loadCatalogCloud(): Promise<Catalog> {
     products[p.id] = { name: String(p.name || '').trim(), unit: String(p.measureUnit || ''), type: t === 'GOOD' ? 'GOODS' : t, group: groups.get(p.parentGroup) || '' };
   }
   // склады — с сервера, если пустит; нет — считаем «все склады вместе»
-  const stores = await iikoServer((get) => get('corporation/stores')).then(parseStores).catch(() => []);
+  const stores = await iikoServer(v, (get) => get('corporation/stores')).then(async (t) => parseStores(t, await secret('iiko_department_id:' + v))).catch(() => []);
   return { products, stores, source: 'cloud' };
 }
-async function loadCatalog(): Promise<Catalog> {
-  try { return await loadCatalogServer(); }
-  catch (e) { if (!(e as any).denied) throw e; return await loadCatalogCloud(); }
+async function loadCatalog(v: string): Promise<Catalog> {
+  try { return await loadCatalogServer(v); }
+  catch (e) { if (!(e as any).denied) throw e; return await loadCatalogCloud(v); }
 }
 
 // остатки на сейчас: {productId: {storeId: amount}}
-async function loadBalance(): Promise<Record<string, Record<string, number>>> {
+async function loadBalance(v: string): Promise<Record<string, Record<string, number>>> {
   const now = new Date(Date.now() + 3 * 3600 * 1000).toISOString().slice(0, 19); // время сервера — Москва
-  const t = await iikoServer((get) => get('v2/reports/balance/stores', { timestamp: now }));
+  const dep = await secret('iiko_department_id:' + v); // только склады своей точки (на сервере есть и склады Мурино)
+  const t = await iikoServer(v, (get) => get('v2/reports/balance/stores', { timestamp: now, ...(dep ? { department: dep } : {}) }));
   const out: Record<string, Record<string, number>> = {};
   for (const r of JSON.parse(t) as any[]) {
     if (!r.product) continue;
@@ -579,8 +606,8 @@ async function loadBalance(): Promise<Record<string, Record<string, number>>> {
 
 // поставщики: кто последним привозил товар (приходные накладные за 90 дней) — кэш 6 часов
 const xmlText = (x: string) => x.replace(/&quot;/g, '"').replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&#39;|&apos;/g, "'");
-async function loadSupply(): Promise<Record<string, { supplier: string; at: string }>> {
-  return iikoServer(async (get) => {
+async function loadSupply(v: string): Promise<Record<string, { supplier: string; at: string }>> {
+  return iikoServer(v, async (get) => {
     const to = new Date(Date.now() + 3 * 3600 * 1000), from = new Date(to.getTime() - 90 * 24 * 3600 * 1000);
     const d = (x: Date) => x.toISOString().slice(0, 10);
     const [sup, inv] = await Promise.all([get('suppliers').catch(() => ''), get('documents/export/incomingInvoice', { from: d(from), to: d(to) })]);
@@ -608,11 +635,12 @@ const storeSection = (name: string) => (/бар/i.test(name) ? 'Бар' : /ку�
 
 // все закупаемые товары с остатками (вкладка «Склад iiko»)
 async function stockAll(staff: Staff, force: boolean) {
+  const v = staff.venue;
   const [cat, bal, supply, { data: items }] = await Promise.all([
-    cached('stock_catalog', 6 * 3600, loadCatalog),
-    cached('stock_balance', 60, loadBalance, force),
-    cached('stock_supply', 6 * 3600, loadSupply, force).catch((e) => ({ _error: (e as Error).message } as any)),
-    db.from('stock_items').select('*').eq('active', true),
+    cached(ck('stock_catalog', v), 6 * 3600, () => loadCatalog(v)),
+    cached(ck('stock_balance', v), 60, () => loadBalance(v), force),
+    cached(ck('stock_supply', v), 6 * 3600, () => loadSupply(v), force).catch((e) => ({ _error: (e as Error).message } as any)),
+    db.from('stock_items').select('*').eq('venue', v).eq('active', true),
   ]);
   const supplyError = (supply as any)._error || null;
   const settings = new Map((items || []).map((x: any) => [x.product_id, x]));
@@ -645,7 +673,7 @@ async function stockAll(staff: Staff, force: boolean) {
     list.push(row);
   }
   list.sort((a, b2) => a.group.localeCompare(b2.group, 'ru') || a.name.localeCompare(b2.name, 'ru'));
-  const { data: at } = await db.from('waiter_cache').select('updated_at').eq('key', 'stock_balance').maybeSingle();
+  const { data: at } = await db.from('waiter_cache').select('updated_at').eq('key', ck('stock_balance', v)).maybeSingle();
   return { items: list, supplyError, at: at?.updated_at || null, stores: cat.stores, perms: effPerms(staff), sections: ms || Object.values(SECTIONS) };
 }
 
@@ -665,13 +693,14 @@ function stockState(it: any, by: Record<string, number>) {
   return { qty, min, max, pack, suggest, low: qty <= min };
 }
 async function stockView(staff: Staff, force: boolean) {
+  const v = staff.venue;
   const [cat, bal, { data: items }] = await Promise.all([
-    cached('stock_catalog', 6 * 3600, loadCatalog, force),
-    cached('stock_balance', 60, loadBalance, force),
-    db.from('stock_items').select('*').eq('active', true).order('name'),
+    cached(ck('stock_catalog', v), 6 * 3600, () => loadCatalog(v), force),
+    cached(ck('stock_balance', v), 60, () => loadBalance(v), force),
+    db.from('stock_items').select('*').eq('venue', v).eq('active', true).order('name'),
   ]);
   const mine = (items || []).filter((it: any) => inMine(staff, it.section));
-  const { data: at } = await db.from('waiter_cache').select('updated_at').eq('key', 'stock_balance').maybeSingle();
+  const { data: at } = await db.from('waiter_cache').select('updated_at').eq('key', ck('stock_balance', v)).maybeSingle();
   const storeName = new Map(cat.stores.map((s) => [s.id, s.name]));
   const list = mine.map((it: any) => {
     const by = bal[it.product_id] || {};
@@ -696,10 +725,10 @@ async function stockView(staff: Staff, force: boolean) {
   return { items: list, stores: cat.stores, at: at?.updated_at || null, perms: effPerms(staff), sections: mySections(staff) || Object.values(SECTIONS) };
 }
 
-async function stockCatalog(b: any) {
-  const cat = await cached('stock_catalog', 6 * 3600, loadCatalog, !!b.force);
+async function stockCatalog(b: any, v: string) {
+  const cat = await cached(ck('stock_catalog', v), 6 * 3600, () => loadCatalog(v), !!b.force);
   const q = String(b.q || '').trim().toLowerCase();
-  const { data: watched } = await db.from('stock_items').select('product_id').eq('active', true);
+  const { data: watched } = await db.from('stock_items').select('product_id').eq('venue', v).eq('active', true);
   const w = new Set((watched || []).map((x: any) => x.product_id));
   const products = Object.entries(cat.products)
     // блюда и модификаторы не лежат на складе — показываем товары и заготовки
@@ -718,17 +747,17 @@ async function stockItemSave(staff: Staff, b: any) {
   if (min == null || min < 0) throw new HttpError(400, 'Укажите минимальный остаток');
   if (!Object.values(SECTIONS).includes(b.section)) throw new HttpError(400, 'Выберите раздел: бар или кухня');
   if (!inMine(staff, b.section)) throw new HttpError(403, 'Нет доступа к разделу «' + b.section + '»');
-  const { data: was } = await db.from('stock_items').select('section, active').eq('product_id', b.productId).maybeSingle();
+  const { data: was } = await db.from('stock_items').select('section, active').eq('venue', staff.venue).eq('product_id', b.productId).maybeSingle();
   if (was?.active && !inMine(staff, was.section)) throw new HttpError(403, 'Эта позиция в разделе «' + (was.section || 'без раздела') + '»');
   const row = {
-    product_id: b.productId, name: String(b.name || '').slice(0, 120) || 'Товар', unit: b.unit ? String(b.unit).slice(0, 20) : null,
+    venue: staff.venue, product_id: b.productId, name: String(b.name || '').slice(0, 120) || 'Товар', unit: b.unit ? String(b.unit).slice(0, 20) : null,
     store_id: b.storeId || null, min_qty: min, max_qty: num(b.max),
     portion: num(b.portion) || null, portion_name: b.portionName ? String(b.portionName).slice(0, 30) : null,
     pack: num(b.pack) || null, pack_name: b.packName ? String(b.packName).slice(0, 30) : null,
     supplier: b.supplier ? String(b.supplier).slice(0, 80) : null, section: b.section,
     active: true, updated_by: staff.id, updated_at: new Date().toISOString(),
   };
-  const { error } = await db.from('stock_items').upsert(row);
+  const { error } = await db.from('stock_items').upsert(row, { onConflict: 'venue,product_id' });
   if (error) throw new HttpError(400, error.message);
   return { ok: true };
 }
@@ -737,14 +766,24 @@ const fmt = (n: number) => String(round(n)).replace('.', ',');
 
 // фоновая проверка (pg_cron каждые 5 минут): позиция опустилась до минимума — одно сообщение в Telegram
 // раздела; снова уведомим, только когда остаток поднимется выше минимума (привезли) и опять упадёт
-async function tgChat(section: string) {
+async function tgChat(section: string, v: string) {
   const key = section === 'Бар' ? 'stock_bar' : section === 'Кухня' ? 'stock_kitchen' : 'stock';
-  return (await secret('telegram_chat_id:' + key)) || (await secret('telegram_chat_id:stock')) || (await secret('telegram_chat_id:' + await venue())) || (await secret('telegram_chat_id'));
+  // Петроградка: telegram_chat_id:stock_bar; Мурино: telegram_chat_id:stock_bar:murino. В чужую группу закупки не уходят
+  return (await vsecret('telegram_chat_id:' + key, v)) || (await vsecret('telegram_chat_id:stock', v)) || (await secret('telegram_chat_id:' + v)) || (await secret('telegram_chat_id'));
 }
 async function stockCheck() {
-  const { data: items } = await db.from('stock_items').select('*').eq('active', true);
+  const { data } = await db.from('stock_items').select('venue').eq('active', true);
+  const out = { checked: 0, notified: 0 };
+  for (const v of new Set((data || []).map((x: any) => x.venue as string))) {
+    // сервер одной точки не ответил — вторую всё равно проверяем
+    try { const r = await stockCheckVenue(v); out.checked += r.checked; out.notified += r.notified; } catch (e) { console.error('stock_check ' + v, e); }
+  }
+  return out;
+}
+async function stockCheckVenue(v: string) {
+  const { data: items } = await db.from('stock_items').select('*').eq('venue', v).eq('active', true);
   if (!items?.length) return { checked: 0, notified: 0 };
-  const [cat, bal] = await Promise.all([cached('stock_catalog', 6 * 3600, loadCatalog), cached('stock_balance', 60, loadBalance, true)]);
+  const [cat, bal] = await Promise.all([cached(ck('stock_catalog', v), 6 * 3600, () => loadCatalog(v)), cached(ck('stock_balance', v), 60, () => loadBalance(v), true)]);
   const now = new Date().toISOString();
   const fresh = new Map<string, string[]>();
   for (const it of items as any[]) {
@@ -756,19 +795,19 @@ async function stockCheck() {
       const sec = it.section || 'Без раздела';
       if (!fresh.has(sec)) fresh.set(sec, []);
       fresh.get(sec)!.push(`• ${name} — осталось ${left}, заказать ${need}${it.supplier ? ` (${it.supplier})` : ''}`);
-      await db.from('stock_items').update({ low_notified_at: now }).eq('product_id', it.product_id);
+      await db.from('stock_items').update({ low_notified_at: now }).eq('venue', v).eq('product_id', it.product_id);
     } else if (!st.low && it.low_notified_at) {
-      await db.from('stock_items').update({ low_notified_at: null }).eq('product_id', it.product_id);
+      await db.from('stock_items').update({ low_notified_at: null }).eq('venue', v).eq('product_id', it.product_id);
     }
   }
   const tok = await secret('telegram_bot_token');
   let notified = 0;
   for (const [sec, lines] of fresh) {
-    const chat = await tgChat(sec);
+    const chat = await tgChat(sec, v);
     if (!tok || !chat) continue;
     const esc = (x: string) => x.replace(/[&<>]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' }[c]!));
     const text = `📦 <b>Пора заказать · ${esc(sec)}</b>\n${lines.map(esc).join('\n')}\n\nОформить заказ: приложение официантов → 📦 Склад`;
-    const r = await fetch(`https://api.telegram.org/bot${tok}/sendMessage`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ chat_id: chat, text, parse_mode: 'HTML' }) });
+    const r = await fetch(`${Deno.env.get('TG_API_BASE') ?? 'https://api.telegram.org'}/bot${tok}/sendMessage`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ chat_id: chat, text, parse_mode: 'HTML' }) });
     if (r.ok) notified += lines.length;
   }
   return { checked: items.length, notified };
@@ -780,7 +819,7 @@ async function stockOrder(staff: Staff, b: any) {
   })).filter((i: any) => i.productId && i.qty > 0 && i.qty < 100000);
   if (!raw.length) throw new HttpError(400, 'В заказе нет позиций');
   // раздел позиции берём из базы, а не из запроса: шеф не закажет барные позиции
-  const { data: rows } = await db.from('stock_items').select('product_id, section').in('product_id', raw.map((i: any) => i.productId));
+  const { data: rows } = await db.from('stock_items').select('product_id, section').eq('venue', staff.venue).in('product_id', raw.map((i: any) => i.productId));
   const sec = new Map((rows || []).map((r: any) => [r.product_id, r.section || 'Без раздела']));
   const bySec = new Map<string, any[]>();
   for (const i of raw) {
@@ -794,18 +833,17 @@ async function stockOrder(staff: Staff, b: any) {
   const tok = await secret('telegram_bot_token');
   const ids: string[] = []; let telegram = false;
   for (const [section, items] of bySec) {
-    const { data: saved, error } = await db.from('stock_orders').insert({ staff_id: staff.id, supplier, items, note, sections: [section] }).select('id').single();
+    const { data: saved, error } = await db.from('stock_orders').insert({ staff_id: staff.id, venue: staff.venue, supplier, items, note, sections: [section] }).select('id').single();
     if (error) throw new Error(error.message);
     ids.push(saved.id);
     // чат: закупки раздела → закупки вообще → чат заведения
     try {
-      const key = section === 'Бар' ? 'stock_bar' : section === 'Кухня' ? 'stock_kitchen' : 'stock';
-      const chat = (await secret('telegram_chat_id:' + key)) || (await secret('telegram_chat_id:stock')) || (await secret('telegram_chat_id:' + await venue())) || (await secret('telegram_chat_id'));
+      const chat = await tgChat(section, staff.venue);
       if (tok && chat) {
         const esc = (x: string) => x.replace(/[&<>]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' }[c]!));
         const lines = items.map((i: any) => `• ${esc(i.name)} — ${i.packs ? `${fmt(i.packs)} ${esc(i.packName || 'уп.')} (${fmt(i.qty)} ${esc(i.unit)})` : `${fmt(i.qty)} ${esc(i.unit)}`}`);
         const text = `🧾 <b>Заказ на закупку · ${esc(section)}</b>${supplier ? ' · ' + esc(supplier) : ''}\n${lines.join('\n')}${note ? '\n\n' + esc(note) : ''}\n\nОформил: ${esc(staff.name)}`;
-        const r = await fetch(`https://api.telegram.org/bot${tok}/sendMessage`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ chat_id: chat, text, parse_mode: 'HTML' }) });
+        const r = await fetch(`${Deno.env.get('TG_API_BASE') ?? 'https://api.telegram.org'}/bot${tok}/sendMessage`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ chat_id: chat, text, parse_mode: 'HTML' }) });
         if (r.ok) { telegram = true; await db.from('stock_orders').update({ telegram: true }).eq('id', saved.id); }
       }
     } catch (e) { console.error('stock telegram', e); }
@@ -833,32 +871,34 @@ Deno.serve(async (req) => {
     switch (a) {
       case 'me': return json({ staff: { ...staff, perms: effPerms(staff) } });
       case 'bootstrap': {
-        const c = await ctx();
-        const [tables, menu, stop, isAlive, occ] = await Promise.all([
-          posLayout().then((l) => l || cached('tables', 600, () => loadTables(c), !!b.force)),
-          posMenu().then((m) => m || cached('menu', 600, () => loadMenu(c), !!b.force)),
-          cached('stop', 60, () => loadStop(c), !!b.force).catch(() => ({})),
-          alive(c),
-          occupied(),
+        const v = staff.venue;
+        const [tables, menu, stop, isAlive, occ, all] = await Promise.all([
+          posLayout(v).then((l) => l || cached(ck('tables', v), 600, async () => loadTables(await ctx(v)), !!b.force)),
+          posMenu(v).then((m) => m || cached(ck('menu', v), 600, async () => loadMenu(await ctx(v)), !!b.force)),
+          stopList(v, 60, !!b.force),
+          alive(v),
+          occupied(v),
+          venues(),
         ]);
-        return json({ staff: { ...staff, perms: effPerms(staff) }, tables, menu, stop, alive: isAlive, occ: occ.tables });
+        return json({ staff: { ...staff, perms: effPerms(staff) }, venue: v, venues: all, tables, menu, stop, alive: isAlive, occ: occ.tables });
       }
+      // venue в коротких ответах: приложение видит, что сотрудника перевели, и перезагружает столы и меню
       case 'stop': {
-        const c = await ctx();
-        const [stop, isAlive] = await Promise.all([cached('stop', 30, () => loadStop(c)).catch(() => ({})), alive(c)]);
-        return json({ stop, alive: isAlive });
+        const [stop, isAlive] = await Promise.all([stopList(staff.venue, 30), alive(staff.venue)]);
+        return json({ venue: staff.venue, stop, alive: isAlive });
       }
       case 'occupied': {
-        const [occ, isAlive] = await Promise.all([occupied(), alive({ org: '', tg: '' })]);
-        return json({ occ: occ.tables, age: occ.age, alive: isAlive });
+        const [occ, isAlive] = await Promise.all([occupied(staff.venue), alive(staff.venue)]);
+        return json({ venue: staff.venue, occ: occ.tables, age: occ.age, alive: isAlive });
       }
-      case 'table_orders': return json(await tableOrders(b));
+      case 'table_orders': return json(await tableOrders(b, staff.venue));
       case 'send': return json(await send(staff, b));
-      case 'status': return json(await status(b));
+      case 'status': return json(await status(b, staff.venue));
       case 'history': {
         const since = new Date(Date.now() - 16 * 3600 * 1000).toISOString();
         let q = db.from('waiter_orders').select('id, kind, table_label, status, error, total, created_at, waiter_staff(name)').gte('created_at', since).order('created_at', { ascending: false }).limit(100);
-        if (staff.role !== 'manager') q = q.eq('staff_id', staff.id);
+        // управляющий видит заказы своей текущей точки, официант — все свои
+        q = staff.role === 'manager' ? q.eq('venue', staff.venue) : q.eq('staff_id', staff.id);
         const { data } = await q;
         return json({ orders: data || [] });
       }
@@ -866,8 +906,8 @@ Deno.serve(async (req) => {
         manager(staff);
         let iikoError = null;
         try { await syncStaff(!!b.force); } catch (e) { iikoError = (e as Error).message; }
-        const { data } = await db.from('waiter_staff').select('id, name, role, active, created_at, iiko_employee_id, iiko_name, perms').order('active', { ascending: false }).order('name');
-        return json({ staff: data || [], iikoError });
+        const { data } = await db.from('waiter_staff').select('id, name, role, active, created_at, iiko_employee_id, iiko_name, perms, venue').order('active', { ascending: false }).order('name');
+        return json({ staff: data || [], venues: await venues(), iikoError });
       }
       case 'staff_iiko': {
         manager(staff);
@@ -879,6 +919,7 @@ Deno.serve(async (req) => {
       case 'staff_save': {
         manager(staff);
         const role = b.role === 'manager' ? 'manager' : 'waiter';
+        const ven = b.venue !== undefined ? await checkVenue(b.venue) : b.id ? null : staff.venue;
         const { data, error } = await db.rpc('waiter_upsert', { p_name: String(b.name || '').slice(0, 60), p_pin: String(b.pin || ''), p_role: role, p_id: b.id || null });
         if (error) throw new HttpError(400, error.message);
         if (b.iikoEmployeeId !== undefined) {
@@ -888,6 +929,7 @@ Deno.serve(async (req) => {
           if (e2) throw new HttpError(400, /unique|duplicate/i.test(e2.message) ? 'Этот сотрудник iiko уже привязан к другому ПИН' : e2.message);
         }
         if (Array.isArray(b.perms)) await db.from('waiter_staff').update({ perms: b.perms.filter((x: string) => PERMS.includes(x)) }).eq('id', data);
+        if (ven) await db.from('waiter_staff').update({ venue: ven }).eq('id', data);
         return json({ id: data });
       }
       case 'staff_update': {
@@ -900,6 +942,7 @@ Deno.serve(async (req) => {
           upd.role = b.role;
         }
         if (Array.isArray(b.perms)) upd.perms = b.perms.filter((x: string) => PERMS.includes(x));
+        if (b.venue !== undefined) upd.venue = await checkVenue(b.venue);
         if (b.name) upd.name = String(b.name).trim().slice(0, 60);
         const { error } = await db.from('waiter_staff').update(upd).eq('id', b.id);
         if (error) throw new HttpError(400, error.message);
@@ -908,14 +951,14 @@ Deno.serve(async (req) => {
 
       /* ---------- склад ---------- */
       case 'stock': need(staff, 'stock_view'); return json(await stockView(staff, !!b.force));
-      case 'stock_catalog': need(staff, 'stock_setup'); return json(await stockCatalog(b));
+      case 'stock_catalog': need(staff, 'stock_setup'); return json(await stockCatalog(b, staff.venue));
       case 'stock_all': need(staff, 'stock_view'); return json(await stockAll(staff, !!b.force));
       case 'stock_item_save': need(staff, 'stock_setup'); return json(await stockItemSave(staff, b));
       case 'stock_item_delete': {
         need(staff, 'stock_setup');
-        const { data: it } = await db.from('stock_items').select('section').eq('product_id', b.productId).maybeSingle();
+        const { data: it } = await db.from('stock_items').select('section').eq('venue', staff.venue).eq('product_id', b.productId).maybeSingle();
         if (it && !inMine(staff, it.section)) throw new HttpError(403, 'Это позиция другого раздела');
-        await db.from('stock_items').update({ active: false, updated_by: staff.id, updated_at: new Date().toISOString() }).eq('product_id', b.productId);
+        await db.from('stock_items').update({ active: false, updated_by: staff.id, updated_at: new Date().toISOString() }).eq('venue', staff.venue).eq('product_id', b.productId);
         return json({ ok: true });
       }
       case 'stock_order': need(staff, 'stock_order'); return json(await stockOrder(staff, b));
@@ -939,7 +982,7 @@ Deno.serve(async (req) => {
       case 'stock_orders': {
         need(staff, 'stock_view');
         let q = db.from('stock_orders').select('id, supplier, items, note, status, telegram, sections, created_at, waiter_staff(name)')
-          .gte('created_at', new Date(Date.now() - 30 * 24 * 3600 * 1000).toISOString()).order('created_at', { ascending: false }).limit(50);
+          .eq('venue', staff.venue).gte('created_at', new Date(Date.now() - 30 * 24 * 3600 * 1000).toISOString()).order('created_at', { ascending: false }).limit(50);
         const ms = mySections(staff);
         if (ms) q = q.overlaps('sections', ms);
         const { data } = await q;
@@ -948,7 +991,7 @@ Deno.serve(async (req) => {
       case 'stock_order_status': {
         need(staff, 'stock_order');
         if (!['new', 'received', 'cancelled'].includes(b.status)) throw new HttpError(400, 'Неверный статус');
-        const { data: o } = await db.from('stock_orders').select('sections').eq('id', b.id).maybeSingle();
+        const { data: o } = await db.from('stock_orders').select('sections').eq('venue', staff.venue).eq('id', b.id).maybeSingle();
         const ms = mySections(staff);
         if (!o || (ms && !(o.sections || []).some((x: string) => ms.includes(x)))) throw new HttpError(403, 'Это заказ другого раздела');
         await db.from('stock_orders').update({ status: b.status, updated_at: new Date().toISOString() }).eq('id', b.id);
